@@ -1,0 +1,73 @@
+import json
+from math import sqrt
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from xml.etree import ElementTree as ET
+
+import numpy as np
+
+from diam20k.gazebo_flight import load_terrain, play, pose_row, prepare, send_pose
+from diam20k.obstacle_map import DEMO_MAP
+from diam20k.relief import checked_surface
+
+
+DRIVE_PROFILE = Path(__file__).resolve().parents[1] / "configs" / "lab-drive.json"
+
+
+class GazeboFlightTests(unittest.TestCase):
+    def test_ned_coordinates_and_heading_convert_to_enu(self):
+        row = pose_row({"time": 1.5, "ned": [125, -36, -42], "attitude": np.eye(3)})
+        np.testing.assert_allclose(row, [1.5, -36, 125, 42, 0, 0, sqrt(.5), sqrt(.5)])
+
+    def test_city_world_and_recording_share_geometry(self):
+        origin, grid, _, _ = load_terrain()
+        self.assertAlmostEqual(checked_surface(grid, DEMO_MAP.bounds).height(0, 0), 0)
+        with TemporaryDirectory() as parent:
+            folder = Path(parent) / "run"
+            result = prepare(folder, drive_profile=DRIVE_PROFILE, fuel_l=0)
+            self.assertIn("топлива", result)
+            world = ET.parse(folder / "world.sdf").getroot().find("world")
+            self.assertEqual(world.findtext("spherical_coordinates/world_frame_orientation"), "ENU")
+            self.assertEqual(float(world.findtext("spherical_coordinates/latitude_deg")), origin.latitude_deg)
+            aircraft = world.find("model[@name='diam20k_aircraft']")
+            self.assertEqual(aircraft.findtext("static"), "false")
+            self.assertEqual(aircraft.findtext("link/gravity"), "false")
+            self.assertIsNone(aircraft.find("link/collision"))
+            frames = json.loads((folder / "flight.json").read_text())["frames"]
+            np.testing.assert_allclose(list(map(float, aircraft.findtext("pose").split()))[:3], frames[0][1:4])
+
+            obstacle = world.find("model[@name='training_obstacle_01']")
+            _, _, down_min = DEMO_MAP.obstacles[0].minimum_ned
+            z = float(obstacle.findtext("pose").split()[2])
+            height = float(obstacle.findtext("link/collision/geometry/box/size").split()[2])
+            self.assertAlmostEqual(z + height / 2, -down_min)
+            self.assertLessEqual(z - height / 2, min(map(min, grid["heights"])) + 1e-10)
+
+            mesh = (folder / "terrain.obj").read_text().splitlines()
+            width = len(grid["heights"][0])
+            self.assertEqual(f"f 1//1 2//1 {width + 1}//1", next(row for row in mesh if row.startswith("f ")))
+            for kind in ("road", "waterway"):
+                map_model = world.find(f"model[@name='map_{kind}']")
+                uri = map_model.findtext("link/visual/geometry/mesh/uri")
+                self.assertTrue((folder / uri).exists())
+                self.assertIsNone(map_model.find("link/collision"))
+            self.assertTrue((folder / "flight.html").exists())
+
+    def test_pose_service_failure_surfaces_error(self):
+        with patch("diam20k.gazebo_flight.subprocess.run", return_value=subprocess.CompletedProcess(
+                [], 0, "data: false\n", "")):
+            with self.assertRaisesRegex(RuntimeError, "Gazebo не принял положение"):
+                send_pose("gz", [0, 0, 0, 20, 0, 0, 0, 1])
+
+    def test_playback_sends_start_and_end_when_transport_is_slow(self):
+        frames = [[t, 0, t, 20, 0, 0, 0, 1] for t in (0, .05, .1, 1)]
+        with TemporaryDirectory() as parent:
+            (Path(parent) / "flight.json").write_text(json.dumps({"frames": frames}))
+            with patch("diam20k.gazebo_flight.shutil.which", return_value="gz"), \
+                 patch("diam20k.gazebo_flight.send_pose") as send, \
+                 patch("diam20k.gazebo_flight.time.monotonic", side_effect=[0, 1.5, 1.5]):
+                play(parent)
+            self.assertEqual([call.args[1] for call in send.call_args_list], [frames[0], frames[-1]])

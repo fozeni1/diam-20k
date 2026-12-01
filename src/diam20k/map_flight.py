@@ -16,7 +16,7 @@ from .inertial_lab import audit_replay
 from .flight_audit import mechanical_sample, work_balance, fuel_inventory, obstacle_passes, DriveMeter, load_drive_profile
 from .parameters import load_body
 from .scenarios import GRAVITY_M_S2, SCENARIOS, TEST_BODY, Scenario, flight_states
-from .relief import terrain_layer, utah_surface, lab_surface
+from .relief import checked_surface, terrain_layer, utah_surface, lab_surface
 from .geography import MapOrigin
 from .obstacle_map import DEMO_GOAL_NED, DEMO_MAP, DEMO_START_NED
 
@@ -89,7 +89,8 @@ def route_scenario(world, body, wind_at):
 def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
                   world=None, body=TEST_BODY, fuel_log=None, engine_log=None, field_ned_ut=None,
                   instrument_rates=False, hull_m=None, inertial_check=False, fuel_rate_l_h=None, battery_log=None,
-                  surface="flat", gnss_outage=None, initial_fuel_l=None, drive_profile=None):
+                  surface="flat", gnss_outage=None, initial_fuel_l=None, drive_profile=None,
+                  terrain_grid=None):
     if drive_profile is not None and (name != "route" or
             any(v is not None for v in (fuel_rate_l_h, fuel_log, engine_log))):
         raise ValueError("Профиль учебного привода применяется к маршруту как отдельный источник расхода")
@@ -107,6 +108,11 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
     ground, mesh = utah_surface(origin, world.bounds) if surface == "utah" else (None, None)
     if surface == "lab":
         ground, mesh = lab_surface(world.bounds)
+    if terrain_grid is not None:
+        if surface != "flat":
+            raise ValueError("Выберите либо готовую поверхность, либо собственную сетку высот")
+        ground, mesh = checked_surface(terrain_grid, world.bounds), terrain_grid
+        surface = "custom"
     if gnss_outage is not None:
         start, end = gnss_outage
         if not np.isfinite([start, end]).all() or not 0 <= start < end:
@@ -279,7 +285,7 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
         status += " · превышена доступная мощность учебного привода"
     return {
         "fuel_estimate": estimate, "inventory": inventory,
-        "relief": None if surface == "lab" else terrain_layer(origin, world.bounds),
+        "relief": terrain_layer(origin, world.bounds) if surface in ("flat", "utah") else None,
         "surface": surface, "terrain_grid": mesh, "gnss_outage": gnss_outage,
         "passes": obstacle_passes(samples, world, blockers),
         "scenario": scenario.title, "mass_kg": body.mass_kg,

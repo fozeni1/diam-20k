@@ -92,14 +92,19 @@ class TerrainGrid:
         return min(gap for _, gap in self._profile(start,end)) - allowance
 
 
-def utah_surface(origin, bounds):
-    if (origin.latitude_deg, origin.longitude_deg, origin.ellipsoid_height_m) != (37.45, -110.61, 1300.):
-        raise ValueError("Сетка Юты привязана к стандартному началу карты")
-    grid = json.loads(files("diam20k").joinpath("utah-grid.json").read_text(encoding="utf-8"))
+def checked_surface(grid, bounds):
     surface = TerrainGrid(**grid)
     for n,e,_ in (bounds.minimum_ned, bounds.maximum_ned):
         for delta in (-40, 40):
             surface.height(n+delta, e+delta)
+    return surface
+
+
+def utah_surface(origin, bounds):
+    if (origin.latitude_deg, origin.longitude_deg, origin.ellipsoid_height_m) != (37.45, -110.61, 1300.):
+        raise ValueError("Сетка Юты привязана к стандартному началу карты")
+    grid = json.loads(files("diam20k").joinpath("utah-grid.json").read_text(encoding="utf-8"))
+    surface = checked_surface(grid, bounds)
     return surface, grid
 
 

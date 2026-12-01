@@ -221,7 +221,11 @@ if (terrain) {
   texture.onload = () => { background = null; draw(); };
   texture.src = terrain.image;
 } else if (mesh) {
-  caption.textContent = 'Учебный полигон · сетка высот 50 м. Вершины и склоны на карте задают поверхность для дальномера и проверки зазора.';
+  caption.textContent = `${data.terrain_name || 'Учебный полигон'} · сетка высот ${mesh.step} м. Вершины и склоны задают поверхность для дальномера и проверки зазора.`;
+  if (data.map_lines?.length) {
+    caption.append(' На виде сверху показаны дороги и водотоки.');
+    if (data.map_source?.attribution) caption.append(' ' + data.map_source.attribution);
+  }
 } else caption.textContent = 'Для этих координат локальной подложки нет. Показана схема полигона.';
 let playing = false;
 let position = 0;
@@ -326,6 +330,12 @@ function draw() {
         path([[n0,e,0], [n1,e,0]], 'rgba(99,114,103,.24)');
       }
     }
+    if (topView) {
+      for (const line of data.map_lines || []) {
+        path(line.points.map(([n,e]) => [n,e,0]), line.kind === 'waterway' ? '#3d6c9e' : '#4a483e',
+             null, 1.5);
+      }
+    }
     const obstacles = [...data.obstacles].sort((a, b) =>
       plane(a.minimum_ned)[1] - plane(b.minimum_ned)[1]);
     for (const box of obstacles) {
@@ -372,7 +382,7 @@ function draw() {
   ctx.fillStyle = terrain ? '#172c26' : '#b4cbd1';
   ctx.textAlign = 'left';
   ctx.font = '12px system-ui';
-  ctx.fillText(mesh && !topView ? 'Рельеф · 50 м' : 'Сетка · 100 м', 14, 21);
+  ctx.fillText(mesh && !topView ? `Рельеф · ${mesh.step} м` : 'Сетка · 100 м', 14, 21);
   const [x0, y0] = project([0,0,0]);
   const [xn, yn] = project([100,0,0]);
   const length = Math.hypot(xn - x0, yn - y0);
