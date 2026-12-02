@@ -30,6 +30,7 @@ class GazeboFlightTests(unittest.TestCase):
             result = prepare(folder, drive_profile=DRIVE_PROFILE, fuel_l=0)
             self.assertIn("топлива", result)
             world = ET.parse(folder / "world.sdf").getroot().find("world")
+            self.assertEqual(world.findtext("gui/plugin[@filename='MinimalScene']/engine"), "ogre2")
             for link in world.findall("model/link"):
                 names = [entry.attrib["name"] for entry in link if "name" in entry.attrib]
                 self.assertEqual(len(names), len(set(names)))

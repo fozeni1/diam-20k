@@ -40,11 +40,14 @@ cd reports/gazebo-city
 gz sim -r -s world.sdf
 ```
 
-Во втором терминале откройте окно Gazebo:
+Во втором терминале откройте окно Gazebo с OpenGL:
 
 ```sh
-gz sim -g
+gz sim -g --render-engine-gui-api-backend opengl
 ```
+
+Дождитесь появления рельефа в окне. На проверенном Mac с Apple Silicon
+этот режим отображает сцену.
 
 На Linux сервер и окно можно открыть одной командой
 `gz sim -r world.sdf` из папки сцены. Наведите камеру на

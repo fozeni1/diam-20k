@@ -192,10 +192,15 @@ def _aircraft(world, replay):
 def _gui(world, bounds):
     gui = ET.SubElement(world, "gui")
     view = ET.SubElement(gui, "plugin", filename="MinimalScene", name="3D View")
+    panel = ET.SubElement(view, "gz-gui")
+    _element(panel, "title", "3D View")
+    ET.SubElement(panel, "property", type="bool", key="showTitleBar").text = "false"
+    ET.SubElement(panel, "property", type="string", key="state").text = "docked"
     n0, e0 = bounds["minimum_ned"][:2]
     n1, e1 = bounds["maximum_ned"][:2]
     north, east = (n0 + n1) / 2, (e0 + e1) / 2
     size = max(n1 - n0, e1 - e0)
+    _element(view, "engine", "ogre2")
     _element(view, "scene", "scene")
     _element(view, "ambient_light", "0.68 0.68 0.68")
     _element(view, "background_color", "0.16 0.23 0.31")
