@@ -18,7 +18,8 @@ import time
 import numpy as np
 
 from .gazebo_transport import open_pose_sender
-from .gazebo_world import AIRCRAFT_NAME, WORLD_NAME, gazebo_pose, write_world
+from .gazebo_world import (AIRCRAFT_NAME, PROPELLER_NAME, PROPELLER_SPIN_REV_S, WORLD_NAME, gazebo_pose,
+                           propeller_offset, propeller_pose, write_world)
 from .geography import MapOrigin
 from .map_flight import simulate_demo, write_replay
 from .obstacle_map import DEMO_MAP
@@ -75,6 +76,21 @@ def pose_row(sample):
     )))
 
 
+def engine_running(sample):
+    """Маршевый двигатель работает, пока расчёт списывает на него топливо."""
+    return (sample.get("fuel_rate_l_h") or 0.0) > 0
+
+
+def propeller_angles(samples):
+    """Накопленный угол поворота винта к каждому кадру, рад. При остановке двигателя угол замирает."""
+    angles = [0.0]
+    for before, after in zip(samples, samples[1:]):
+        turning = engine_running(before) and engine_running(after)
+        step = 2 * np.pi * PROPELLER_SPIN_REV_S * (after["time"] - before["time"]) if turning else 0.0
+        angles.append(angles[-1] + step)
+    return angles
+
+
 def telemetry_row(sample, avionics):
     attitude = sample["attitude"]
     velocity = sample["velocity"]
@@ -82,6 +98,7 @@ def telemetry_row(sample, avionics):
     fuel = sample.get("fuel_remaining_l")
     return {
         "phase": sample.get("phase"),
+        "engine_running": engine_running(sample),
         "agl_m": sample["agl_m"],
         "speed_m_s": hypot(*velocity[:2]),
         "climb_m_s": -velocity[2],
@@ -136,6 +153,8 @@ def prepare(directory, *, terrain=None, map_path=None, drive_profile, body_confi
     recording = {"terrain": name, "source": source, "status": replay["status"],
                  "map_source": map_source,
                  "frames": [pose_row(sample) for sample in replay["samples"]],
+                 "propeller": {"offset_m": list(propeller_offset(replay)),
+                               "angle_rad": propeller_angles(replay["samples"])},
                  "telemetry": [telemetry_row(sample, replay["summary"].get("avionics", {}))
                                for sample in replay["samples"]]}
     if full_cycle:
@@ -148,7 +167,7 @@ def prepare(directory, *, terrain=None, map_path=None, drive_profile, body_confi
     with TemporaryDirectory(prefix=".gazebo-flight-", dir=directory.parent) as temp:
         run = Path(temp) / "run"
         run.mkdir()
-        write_world(run, replay, origin)
+        write_world(run, replay, origin, recording["frames"][0])
         write_replay(run / "flight.html", replay)
         (run / "flight.json").write_text(
             json.dumps(recording, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n",
@@ -158,9 +177,9 @@ def prepare(directory, *, terrain=None, map_path=None, drive_profile, body_confi
     return recording["status"]
 
 
-def send_pose(gz, frame):
+def send_pose(gz, frame, model=AIRCRAFT_NAME):
     _, x, y, z, qx, qy, qz, qw = frame
-    request = (f'name: "{AIRCRAFT_NAME}" position {{x: {x:.12g} y: {y:.12g} z: {z:.12g}}} '
+    request = (f'name: "{model}" position {{x: {x:.12g} y: {y:.12g} z: {z:.12g}}} '
                f"orientation {{x: {qx:.12g} y: {qy:.12g} z: {qz:.12g} w: {qw:.12g}}}")
     reply = subprocess.run(
         [gz, "service", "-s", f"/world/{WORLD_NAME}/set_pose", "--reqtype", "gz.msgs.Pose",
@@ -213,6 +232,14 @@ def play(directory, *, speed=1.0, rate=None, phase=None, follow=False):
         if not np.all(np.isfinite(norms) & (norms > 0)):
             raise ValueError("Нулевой или некорректный кватернион")
         frames[:, 4:] /= norms[:, None]
+        # В записях без винта (старых или собранных вручную) двигаем только аппарат.
+        propeller = recording.get("propeller")
+        if propeller is not None:
+            offset = np.asarray(propeller["offset_m"], dtype=float)
+            angles = np.asarray(propeller["angle_rad"], dtype=float)
+            if offset.shape != (3,) or angles.shape != times.shape or not (
+                    np.isfinite(offset).all() and np.isfinite(angles).all()):
+                raise ValueError("Для винта нужны смещение из трёх чисел и угол на каждый кадр")
     except (ValueError, KeyError, TypeError) as error:
         raise ValueError(f"Некорректная запись {path}: {error}") from error
 
@@ -223,7 +250,10 @@ def play(directory, *, speed=1.0, rate=None, phase=None, follow=False):
             raise ValueError("Этой фазы в записи нет. Выберите запись, созданную с --full-cycle")
         begin = phases[index]["time_s"]
         end = phases[index + 1]["time_s"] if index + 1 < len(phases) else times[-1]
-        frames = frames[np.searchsorted(times, begin):np.searchsorted(times, end, side="right")].copy()
+        chosen = slice(np.searchsorted(times, begin), np.searchsorted(times, end, side="right"))
+        frames = frames[chosen].copy()
+        if propeller is not None:
+            angles = angles[chosen]
         if not len(frames):
             raise ValueError("В выбранной фазе нет кадров")
         times = frames[:, 0]
@@ -239,10 +269,21 @@ def play(directory, *, speed=1.0, rate=None, phase=None, follow=False):
     if native is None:
         print("Быстрый транспорт Gazebo недоступен. Используется запуск команды gz для каждого кадра.",
               file=sys.stderr)
+    turn = None
+    if propeller is not None:
+        turn = open_pose_sender(gz, PROPELLER_NAME) if native is not None else None
+        if turn is None:
+            turn = partial(send_pose, gz, model=PROPELLER_NAME)
+
+    def show(frame):
+        send(frame)
+        if turn is not None:
+            turn(propeller_pose(frame, offset, float(np.interp(frame[0], times, angles))))
+
     interval = 1 / (rate if rate is not None else (30.0 if native is not None else 5.0))
     duration = times[-1] / speed
     try:
-        send(frames[0].tolist())
+        show(frames[0].tolist())
         started = time.monotonic()
         elapsed = 0.0
         while elapsed < duration:
@@ -250,12 +291,13 @@ def play(directory, *, speed=1.0, rate=None, phase=None, follow=False):
             time.sleep(max(0., target - (time.monotonic() - started)))
             elapsed = max(target, time.monotonic() - started)
             if elapsed >= duration:
-                send(frames[-1].tolist())
+                show(frames[-1].tolist())
             else:
-                send(interpolate_pose(frames, times, elapsed * speed))
+                show(interpolate_pose(frames, times, elapsed * speed))
     finally:
-        if hasattr(send, "close"):
-            send.close()
+        for sender in (send, turn):
+            if hasattr(sender, "close"):
+                sender.close()
 
 
 def main(argv=None):

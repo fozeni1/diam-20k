@@ -77,12 +77,13 @@ class _PoseProcess:
             self.process.stdout.close()
 
 
-def open_pose_sender(gz):
+def open_pose_sender(gz, model=None):
     """Return a persistent sender, or None when Gazebo Python support is unavailable."""
     from .gazebo_world import AIRCRAFT_NAME, WORLD_NAME
 
+    model = AIRCRAFT_NAME if model is None else model
     service = f"/world/{WORLD_NAME}/set_pose"
-    sender = _native_pose_sender(service, AIRCRAFT_NAME)
+    sender = _native_pose_sender(service, model)
     if sender is not None or sys.platform != "darwin":
         return sender
 
@@ -100,7 +101,7 @@ def open_pose_sender(gz):
         env[key] = os.pathsep.join(filter(None, (str(path), env.get(key))))
     try:
         process = subprocess.Popen(
-            [sys.executable, "-u", str(Path(__file__).resolve()), service, AIRCRAFT_NAME],
+            [sys.executable, "-u", str(Path(__file__).resolve()), service, model],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, env=env,
         )

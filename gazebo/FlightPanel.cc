@@ -58,6 +58,14 @@ void FlightPanel::setMode(const QString &choice)
   mode = choice;
   frames = recorded;
   measurements = values;
+  // Recordings made before the propeller model was added simply have no such block.
+  const auto propeller = data.value("propeller").toObject();
+  const auto offset = propeller.value("offset_m").toArray();
+  propellerAngles = propeller.value("angle_rad").toArray();
+  if (offset.size() == 3 && propellerAngles.size() == frames.size())
+    propellerOffset = QVector3D(offset.at(0).toDouble(), offset.at(1).toDouble(), offset.at(2).toDouble());
+  else
+    propellerAngles = QJsonArray();
   duration = frames.last().toArray().at(0).toDouble();
   status = data.value("status").toString();
   error.clear();
@@ -134,18 +142,31 @@ void FlightPanel::render(double time)
                        row.at(5).toDouble(), row.at(6).toDouble()).normalized();
   };
   const auto q = QQuaternion::slerp(quaternion(a), quaternion(b), u);
-  gz::msgs::Pose pose;
-  pose.set_name("diam20k_aircraft");
-  pose.mutable_position()->set_x(position(1));
-  pose.mutable_position()->set_y(position(2));
-  pose.mutable_position()->set_z(position(3));
-  pose.mutable_orientation()->set_x(q.x());
-  pose.mutable_orientation()->set_y(q.y());
-  pose.mutable_orientation()->set_z(q.z());
-  pose.mutable_orientation()->set_w(q.scalar());
+  const QVector3D center(position(1), position(2), position(3));
   std::function<void(const gz::msgs::Boolean &, bool)> callback =
       [](const gz::msgs::Boolean &, bool) {};
-  if (!node.Request("/world/diam20k/set_pose", pose, callback))
+  const auto place = [&](const char *name, const QVector3D &point, const QQuaternion &turn) {
+    gz::msgs::Pose pose;
+    pose.set_name(name);
+    pose.mutable_position()->set_x(point.x());
+    pose.mutable_position()->set_y(point.y());
+    pose.mutable_position()->set_z(point.z());
+    pose.mutable_orientation()->set_x(turn.x());
+    pose.mutable_orientation()->set_y(turn.y());
+    pose.mutable_orientation()->set_z(turn.z());
+    pose.mutable_orientation()->set_w(turn.scalar());
+    return node.Request("/world/diam20k/set_pose", pose, callback);
+  };
+  bool accepted = place("diam20k_aircraft", center, q);
+  if (accepted && !propellerAngles.isEmpty())
+  {
+    // The propeller follows the tail and turns about the body x axis while the engine runs.
+    const double angle = (1 - u)*propellerAngles.at(low).toDouble()
+        + u*propellerAngles.at(std::min(low + 1, frames.size() - 1)).toDouble();
+    const auto spin = QQuaternion::fromAxisAndAngle(1, 0, 0, float(angle * 180.0 / M_PI));
+    accepted = place("diam20k_propeller", center + q.rotatedVector(propellerOffset), q * spin);
+  }
+  if (!accepted)
   {
     timer.stop();
     error = QStringLiteral("Gazebo не принял команду положения");

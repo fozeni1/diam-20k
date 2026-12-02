@@ -9,7 +9,9 @@ from xml.etree import ElementTree as ET
 
 import numpy as np
 
-from diam20k.gazebo_flight import interpolate_pose, load_terrain, play, pose_row, prepare, send_pose
+from diam20k.gazebo_flight import (interpolate_pose, load_terrain, play, pose_row, prepare, propeller_angles,
+                                   send_pose)
+from diam20k.gazebo_world import PROPELLER_SPIN_REV_S, propeller_pose
 from diam20k.obstacle_map import DEMO_MAP
 from diam20k.relief import checked_surface
 
@@ -40,6 +42,18 @@ class GazeboFlightTests(unittest.TestCase):
             self.assertEqual(aircraft.findtext("static"), "false")
             self.assertEqual(aircraft.findtext("link/gravity"), "false")
             self.assertIsNone(aircraft.find("link/collision"))
+            # Маршевый двигатель стоит за хвостом. Винт — отдельная модель позади него.
+            self.assertIsNotNone(aircraft.find("link/visual[@name='engine_visual']"))
+            propeller = world.find("model[@name='diam20k_propeller']")
+            self.assertEqual(propeller.findtext("static"), "false")
+            self.assertEqual(propeller.findtext("link/gravity"), "false")
+            recording = json.loads((folder / "flight.json").read_text())
+            frames = recording["frames"]
+            self.assertEqual(len(recording["propeller"]["angle_rad"]), len(frames))
+            expected = propeller_pose(frames[0], recording["propeller"]["offset_m"], 0.)
+            np.testing.assert_allclose(list(map(float, propeller.findtext("pose").split()))[:3],
+                                       expected[1:4])
+            self.assertAlmostEqual(np.hypot(*np.subtract(expected[1:3], frames[0][1:3])), 1.15)
             frames = json.loads((folder / "flight.json").read_text())["frames"]
             np.testing.assert_allclose(list(map(float, aircraft.findtext("pose").split()))[:3], frames[0][1:4])
 
@@ -82,6 +96,38 @@ class GazeboFlightTests(unittest.TestCase):
                  patch("diam20k.gazebo_flight.time.monotonic", side_effect=[0, 1.5, 1.5]):
                 play(parent)
             self.assertEqual([call.args[1] for call in send.call_args_list], [frames[0], frames[-1]])
+
+    def test_propeller_turns_only_while_engine_runs(self):
+        samples = [{"time": t, "fuel_rate_l_h": rate}
+                   for t, rate in ((0, 0.), (.5, 0.), (1, .2), (1.5, .2), (2, .2), (2.5, 0.), (3, None))]
+        angles = propeller_angles(samples)
+        turn = 2 * np.pi * PROPELLER_SPIN_REV_S * .5
+        np.testing.assert_allclose(angles, [0, 0, 0, turn, 2 * turn, 2 * turn, 2 * turn])
+
+    def test_propeller_follows_tail_and_spins_about_body_axis(self):
+        # Нос на север в ENU: поворот корпуса на 90° вокруг вертикали.
+        frame = [1., 10, 20, 30, 0, 0, sqrt(.5), sqrt(.5)]
+        still = propeller_pose(frame, (-1.15, 0, 0), 0.)
+        np.testing.assert_allclose(still, [1, 10, 18.85, 30, 0, 0, sqrt(.5), sqrt(.5)], atol=1e-12)
+        half_turn = propeller_pose(frame, (-1.15, 0, 0), np.pi)
+        np.testing.assert_allclose(half_turn[:4], still[:4], atol=1e-12)
+        # Пол-оборота вокруг продольной оси, которая сейчас смотрит на север (ось y ENU).
+        np.testing.assert_allclose(half_turn[4:], [sqrt(.5), sqrt(.5), 0, 0], atol=1e-12)
+
+    def test_playback_moves_propeller_with_aircraft(self):
+        frames = [[t, 0, t, 20, 0, 0, 0, 1] for t in (0, 1)]
+        propeller = {"offset_m": [-1.15, 0, 0], "angle_rad": [0, np.pi]}
+        with TemporaryDirectory() as parent:
+            (Path(parent) / "flight.json").write_text(json.dumps({"frames": frames, "propeller": propeller}))
+            with patch("diam20k.gazebo_flight.shutil.which", return_value="gz"), \
+                 patch("diam20k.gazebo_flight.open_pose_sender", return_value=None), \
+                 patch("diam20k.gazebo_flight.send_pose") as send, \
+                 patch("diam20k.gazebo_flight.time.monotonic", side_effect=[0, 1.5, 1.5]):
+                play(parent)
+        calls = [(call.kwargs.get("model"), call.args[1]) for call in send.call_args_list]
+        self.assertEqual([model for model, _ in calls], [None, "diam20k_propeller"] * 2)
+        np.testing.assert_allclose(calls[1][1], [0, -1.15, 0, 20, 0, 0, 0, 1], atol=1e-12)
+        np.testing.assert_allclose(calls[3][1], [1, -1.15, 1, 20, 1, 0, 0, 0], atol=1e-12)
 
     def test_playback_can_start_at_landing_and_finishes_at_touchdown(self):
         frames = [[t, 0, t, 20 - t, 0, 0, 0, 1] for t in (0, 1, 2, 3)]
