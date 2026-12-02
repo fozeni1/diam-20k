@@ -238,7 +238,44 @@ def wind(body=TEST_BODY, rotors_body_m=TEST_ROTORS_BODY_M, *, wind_ned_m_s=(0.0,
                     duration_s, dt_s, exact)
 
 
-SCENARIOS = {"free-fall": free_fall, "hover": hover, "climb": climb, "wind": wind}
+def cruise(body=TEST_BODY, rotors_body_m=TEST_ROTORS_BODY_M, *, thrust_n=4.0,
+           drag_area_m2=TEST_DRAG_AREA_M2, density_kg_m3=1.225,
+           altitude_m=50.0, duration_s=30.0, dt_s=0.01):
+    """Разгон маршевым двигателем: подъёмные винты держат вес, двигатель толкает вперёд.
+
+    Тяга двигателя постоянна, направлена по +x корпуса и приложена в ЦМ, поэтому
+    момента не создаёт. Ей противостоит сопротивление F = −½·ρ·C_D·A·u·|u|,
+    и скорость стремится к установившейся v∞ = √(2·T / (ρ·C_D·A)).
+    """
+    thrust = _positive(thrust_n, "Тяга маршевого двигателя")
+    drag_area = _vector(drag_area_m2, 3, "Площади сопротивления")
+    if drag_area.min() < 0 or drag_area[0] == 0:
+        raise ValueError("Площадь сопротивления по оси x должна быть положительной")
+    factor = 0.5 * _positive(density_kg_m3, "Плотность воздуха") * drag_area
+    lift_force, lift_moment = rotor_loads(hover_thrusts(body, rotors_body_m), rotors_body_m)
+    engine_force = np.array([thrust, 0.0, 0.0])
+    start = level_state(altitude_m)
+    still_air = np.zeros(3)
+    top_speed = np.sqrt(thrust / factor[0])
+    time_constant = body.mass_kg / (factor[0] * top_speed)
+
+    def loads(time_s, state):
+        air = air_data(state, still_air, density_kg_m3)["velocity_body_m_s"]
+        return lift_force + engine_force - factor * air * np.abs(air), lift_moment
+
+    def exact(time_s):
+        states = np.tile(start, (len(time_s), 1))
+        ratio = time_s / time_constant
+        states[:, 3] = top_speed * np.tanh(ratio)
+        # ln ch x = x + ln(1 + e^(−2x)) − ln 2: без переполнения при больших x.
+        states[:, 0] += top_speed * time_constant * (ratio + np.log1p(np.exp(-2 * ratio)) - np.log(2))
+        return states
+
+    return Scenario("cruise", "Разгон маршевым двигателем", body, start, loads,
+                    duration_s, dt_s, exact)
+
+
+SCENARIOS = {"free-fall": free_fall, "hover": hover, "climb": climb, "wind": wind, "cruise": cruise}
 
 
 def flight_states(scenario):
