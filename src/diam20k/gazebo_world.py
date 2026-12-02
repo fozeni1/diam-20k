@@ -85,7 +85,7 @@ def _model(world, name, pose, *, static=True):
 
 def _geometry(link, name, shape, parameters, color, *, pose=None, collision=False):
     for kind in ("visual", "collision") if collision else ("visual",):
-        part = ET.SubElement(link, kind, name=name)
+        part = ET.SubElement(link, kind, name=f"{name}_{kind}")
         if pose is not None:
             _element(part, "pose", _numbers(pose))
         form = ET.SubElement(ET.SubElement(part, "geometry"), shape)

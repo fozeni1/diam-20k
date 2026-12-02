@@ -30,6 +30,9 @@ class GazeboFlightTests(unittest.TestCase):
             result = prepare(folder, drive_profile=DRIVE_PROFILE, fuel_l=0)
             self.assertIn("топлива", result)
             world = ET.parse(folder / "world.sdf").getroot().find("world")
+            for link in world.findall("model/link"):
+                names = [entry.attrib["name"] for entry in link if "name" in entry.attrib]
+                self.assertEqual(len(names), len(set(names)))
             self.assertEqual(world.findtext("spherical_coordinates/world_frame_orientation"), "ENU")
             self.assertEqual(float(world.findtext("spherical_coordinates/latitude_deg")), origin.latitude_deg)
             aircraft = world.find("model[@name='diam20k_aircraft']")
