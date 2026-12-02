@@ -9,7 +9,7 @@ from xml.etree import ElementTree as ET
 
 import numpy as np
 
-from diam20k.gazebo_flight import load_terrain, play, pose_row, prepare, send_pose
+from diam20k.gazebo_flight import interpolate_pose, load_terrain, play, pose_row, prepare, send_pose
 from diam20k.obstacle_map import DEMO_MAP
 from diam20k.relief import checked_surface
 
@@ -66,11 +66,18 @@ class GazeboFlightTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Gazebo не принял положение"):
                 send_pose("gz", [0, 0, 0, 20, 0, 0, 0, 1])
 
+    def test_interpolation_uses_short_arc_when_quaternion_sign_flips(self):
+        frames = np.array([[0, 0, 0, 20, 0, 0, 0, 1], [1, 0, 20, 20, 0, 0, -1, 0]], dtype=float)
+        frames[1, 6:] = [-sqrt(.5), -sqrt(.5)]
+        np.testing.assert_allclose(interpolate_pose(frames, frames[:, 0], .5),
+                                   [.5, 0, 10, 20, 0, 0, np.sin(np.pi / 8), np.cos(np.pi / 8)])
+
     def test_playback_sends_start_and_end_when_transport_is_slow(self):
         frames = [[t, 0, t, 20, 0, 0, 0, 1] for t in (0, .05, .1, 1)]
         with TemporaryDirectory() as parent:
             (Path(parent) / "flight.json").write_text(json.dumps({"frames": frames}))
             with patch("diam20k.gazebo_flight.shutil.which", return_value="gz"), \
+                 patch("diam20k.gazebo_flight.open_pose_sender", return_value=None), \
                  patch("diam20k.gazebo_flight.send_pose") as send, \
                  patch("diam20k.gazebo_flight.time.monotonic", side_effect=[0, 1.5, 1.5]):
                 play(parent)

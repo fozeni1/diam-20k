@@ -24,6 +24,9 @@
   .number { font-size:clamp(32px,3.5vw,54px); letter-spacing:-.05em; line-height:1.05; }
   .fuelDetail { color:#536359; font-size:14px; }
   .divider { border-top:1px solid #d4dacf; padding-top:12px; margin-top:5px; }
+  #avionicsPanel { display:grid; gap:5px; }
+  #avionicsPanel meter { width:100%; height:12px; }
+  #batteryNow { font-size:20px; font-weight:600; }
   #navPlot {width:100%;height:130px;display:block} #navLegend {font-size:13px;color:#415a50}
   #profile { display:block; width:100%; height:70px; }
   .controls { display:flex; gap:10px; align-items:center; flex-wrap:wrap; padding:12px 16px; }
@@ -60,6 +63,14 @@
   <a id="fuelSource" href="https://www.os-engines.co.jp/english/line_up/engine/air/gas/manual/GF40_EG.pdf" target="_blank" rel="noopener" hidden>Пример из руководства GF40 ↗</a>
   <p id="fuelNow" class="divider"></p>
   <p id="tankNow" hidden></p>
+  <section id="avionicsPanel" class="divider" aria-labelledby="avionicsTitle" hidden>
+    <h2 id="avionicsTitle">Батарея и бортовой процессор</h2>
+    <output id="batteryNow" aria-live="off"></output>
+    <meter id="batteryLevel" min="0" max="1" value="0" aria-label="Доля начального запаса батареи"></meter>
+    <p id="electricNow" class="fuelDetail"></p>
+    <p id="processorNow" class="fuelDetail"></p>
+    <p id="processorSensors" class="fuelDetail"></p>
+  </section>
   <h2 class="divider">Высота над поверхностью</h2><output id="heightNow"></output>
   <canvas id="profile" aria-label="Вертикальный зазор от центра до земли по времени"></canvas></aside></div>
   <details id="results">
@@ -129,6 +140,14 @@ const incrementError = insPosition ? metric(instruments, 'Ошибка смещ�
 const reconError = insPosition ? metric(instruments, 'Ошибка восстановления по соседним отметкам GNSS, м') : null;
 const report = data.summary;
 const format = new Intl.NumberFormat('ru-RU', {maximumFractionDigits: 2});
+const energy = new Intl.NumberFormat('ru-RU', {maximumFractionDigits: 4});
+const avionics = report.avionics;
+const avionicsPanel = document.querySelector('#avionicsPanel');
+const batteryNow = document.querySelector('#batteryNow');
+const batteryLevel = document.querySelector('#batteryLevel');
+const electricNow = document.querySelector('#electricNow');
+const processorNow = document.querySelector('#processorNow');
+const processorSensors = document.querySelector('#processorSensors');
 document.querySelector('#outcome').textContent = data.status;
 const metrics = document.querySelector('#metrics');
 const estimate = data.fuel_estimate;
@@ -174,8 +193,19 @@ if (report.drive) {
   metric(metrics, 'Пиковая потребная мощность учебного привода').textContent =
     format.format(report.drive.peak_demand_w) + ' из ' + format.format(report.drive.max_shaft_w) + ' Вт';
   metric(metrics, 'Дефицит энергии при ограничении мощности').textContent = format.format(report.drive.unserved_wh) + ' Вт·ч';
-  metric(metrics, 'Расчётное питание бортовой электроники').textContent = format.format(report.drive.auxiliary_wh) +
-    ' Вт·ч при ' + format.format(report.drive.auxiliary_w) + ' Вт';
+  if (!avionics)
+    metric(metrics, 'Расчётное питание бортовой электроники').textContent = format.format(report.drive.auxiliary_wh) +
+      ' Вт·ч при ' + format.format(report.drive.auxiliary_w) + ' Вт';
+}
+if (avionics) {
+  metric(metrics, 'Начальный запас батареи').textContent = energy.format(avionics.battery_initial_wh) + ' Вт·ч';
+  metric(metrics, 'Остаток батареи к концу записи').textContent = energy.format(avionics.battery_remaining_wh) + ' Вт·ч';
+  metric(metrics, 'Энергия, израсходованная бортовой электроникой').textContent =
+    energy.format(avionics.electric_used_wh) + ' Вт·ч при ' + format.format(avionics.electric_power_w) + ' Вт';
+  metric(metrics, 'Бортовой процессор · мощность и частота опроса').textContent =
+    format.format(avionics.processor_power_w) + ' Вт · ' + format.format(avionics.processor_rate_hz) + ' Гц';
+  metric(metrics, 'Приборы и прочая электроника').textContent =
+    format.format(avionics.electric_power_w - avionics.processor_power_w) + ' Вт';
 }
 if (report.battery) {
   metric(metrics, 'Чистый расход энергии батареи').textContent =
@@ -456,6 +486,18 @@ function update() {
     const tank = document.querySelector('#tankNow');
     tank.hidden = false;
     tank.textContent = 'Остаток в баке · ' + interval(row.fuel_remaining_l, 3) + ' л';
+  }
+  const onboard = row.avionics;
+  avionicsPanel.hidden = !avionics || !onboard;
+  if (avionics && onboard) {
+    batteryNow.textContent = energy.format(onboard.battery_remaining_wh) + ' Вт·ч осталось';
+    batteryLevel.value = avionics.battery_initial_wh > 0 ? onboard.battery_remaining_wh / avionics.battery_initial_wh : 0;
+    electricNow.textContent = 'Израсходовано ' + energy.format(onboard.electric_used_wh) + ' Вт·ч';
+    processorNow.textContent = onboard.powered === false ? 'Бортовой процессор обесточен' :
+      'Циклов опроса · ' + format.format(onboard.processor_cycles) +
+      ' · ' + format.format(avionics.processor_rate_hz) + ' Гц';
+    processorSensors.textContent = 'GNSS · ' + (onboard.gnss_available ? 'есть отметка' : 'нет отметки') +
+      ' · Дальномер · ' + (onboard.range_available ? 'есть показание' : 'нет показания');
   }
   altitudeProfile();
   if (insPosition) {

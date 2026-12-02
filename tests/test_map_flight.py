@@ -1,3 +1,4 @@
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -7,6 +8,8 @@ from diam20k.course import plan_course
 from diam20k.geography import MapOrigin
 from diam20k.map_flight import flight_summary, simulate_demo
 from diam20k.obstacle_map import Box, DEMO_GOAL_NED, DEMO_MAP, DEMO_START_NED, ObstacleMap
+
+DRIVE_PROFILE = Path(__file__).resolve().parents[1] / "configs" / "lab-drive.json"
 
 
 class MapFlightTests(unittest.TestCase):
@@ -33,6 +36,11 @@ class MapFlightTests(unittest.TestCase):
             self.assertGreater(replay["summary"]["distance_m"], 4000)
             self.assertEqual(len(replay["blockers"]), 8)
             rows = replay["samples"]
+            noses = np.array([np.array(row["attitude"])[:, 0] for row in rows])
+            velocities = np.array([row["velocity"] for row in rows])
+            velocity_unit = velocities / np.linalg.norm(velocities, axis=1, keepdims=True)
+            error_deg = np.rad2deg(np.arccos(np.clip(np.sum(noses * velocity_unit, axis=1), -1, 1)))
+            self.assertLess(float(np.max(error_deg)), 6.)
             self.assertEqual(rows[-1]["time"], 200)
             np.testing.assert_allclose(rows[-1]["ned"], DEMO_GOAL_NED, atol=0.01)
             for a, b in zip(rows, rows[1:]):
@@ -57,6 +65,31 @@ class MapFlightTests(unittest.TestCase):
                                       "west", "above", "east", "west"])
         self.assertGreater(windy["samples"][800]["ned"][1] - calm["samples"][800]["ned"][1], 20)
         self.assertTrue(all(r["wind_east"] == 0 for r in calm["samples"]))
+
+    def test_computer_observes_gnss_and_stops_before_overdrawing_battery(self):
+        replay = simulate_demo(drive_profile=DRIVE_PROFILE, initial_fuel_l=1.,
+                               initial_battery_wh=.01, gnss_outage=(.2, .4))
+        rows = replay["samples"]
+        self.assertIn("разрядилась бортовая батарея", replay["status"])
+        self.assertTrue(rows[2]["avionics"]["gnss_available"])
+        self.assertFalse(rows[5]["avionics"]["gnss_available"])
+        self.assertTrue(rows[9]["avionics"]["gnss_available"])
+        self.assertEqual(rows[9]["avionics"]["processor_cycles"], 10)
+        summary = replay["summary"]
+        self.assertEqual(summary["avionics"]["electric_power_w"], 22.)
+        self.assertEqual(summary["avionics"]["processor_rate_hz"], 20.)
+        self.assertAlmostEqual(summary["avionics"]["electric_used_wh"], 22. * rows[-1]["time"] / 3600)
+        self.assertGreaterEqual(summary["avionics"]["battery_remaining_wh"], 0.)
+        self.assertGreater(summary["first_rejected_s"] * 22. / 3600, .01)
+        self.assertLess(replay["sensor_series"]["gyro_rad_s"][-1][0], summary["first_rejected_s"])
+
+    def test_empty_battery_keeps_only_unpowered_start(self):
+        replay = simulate_demo(initial_battery_wh=0.)
+        self.assertIn("разрядилась бортовая батарея", replay["status"])
+        self.assertEqual(len(replay["samples"]), 1)
+        initial = replay["samples"][0]["avionics"]
+        self.assertFalse(initial["powered"])
+        self.assertEqual(initial["processor_cycles"], 0)
 
     def test_course_changes_when_obstacle_moves(self):
         for low, high, sign in [(-280, 55, 1), (-55, 280, -1)]:

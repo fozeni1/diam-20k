@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .avionics import AvionicsPower, FlightComputer
 from .course import plan_course
 from .dynamics import rotation
 from .instruments import battery_energy, compare_recording, downward_range, fuel_usage, readings
@@ -72,14 +73,18 @@ def route_scenario(world, body, wind_at):
         # Боковое сопротивление пропорционально скорости относительно воздуха.
         drag = (wind_speed - ground_velocity[1]) / 2.0
         east_accel = acceleration[0] + velocity[0] / 2.0 + drag
-        force_ned = body.mass_kg * np.array([0, east_accel, acceleration[1] - GRAVITY_M_S2])
+        acceleration_ned = np.array([0, east_accel, acceleration[1]])
+        force_ned = body.mass_kg * (acceleration_ned - [0, 0, GRAVITY_M_S2])
 
-        # Учебный закон момента разворачивает продольную ось вдоль скорости.
-        direction_body = current[3:6] / np.linalg.norm(ground_velocity)
+        # Упреждение по скорости поворота вектора скорости уменьшает отставание носа.
+        speed_squared = ground_velocity @ ground_velocity
+        direction_body = current[3:6] / np.sqrt(speed_squared)
         angular_error = np.array([0, -direction_body[2], direction_body[1]])
+        turn_rate = attitude.T @ np.cross(ground_velocity, acceleration_ned) / speed_squared
+        turn_rate[0] = 0.0
         omega = current[10:13]
         inertia = body.inertia_kg_m2
-        moment = inertia @ (4 * angular_error - 4 * omega) + np.cross(omega, inertia @ omega)
+        moment = inertia @ (4 * angular_error + 4 * (turn_rate - omega)) + np.cross(omega, inertia @ omega)
         return attitude.T @ force_ned, moment
 
     return Scenario("route", "Маршрут с заданными результирующими нагрузками",
@@ -90,13 +95,17 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
                   world=None, body=TEST_BODY, fuel_log=None, engine_log=None, field_ned_ut=None,
                   instrument_rates=False, hull_m=None, inertial_check=False, fuel_rate_l_h=None, battery_log=None,
                   surface="flat", gnss_outage=None, initial_fuel_l=None, drive_profile=None,
-                  terrain_grid=None):
+                  terrain_grid=None, initial_battery_wh=None, processor_power_w=4.0):
     if drive_profile is not None and (name != "route" or
             any(v is not None for v in (fuel_rate_l_h, fuel_log, engine_log))):
         raise ValueError("Профиль учебного привода применяется к маршруту как отдельный источник расхода")
     if initial_fuel_l is not None and (not np.isfinite(initial_fuel_l) or initial_fuel_l < 0):
         raise ValueError("Начальный объём топлива должен быть конечным и неотрицательным")
     meter = None if drive_profile is None else DriveMeter(load_drive_profile(drive_profile))
+    avionics_power = None
+    if initial_battery_wh is not None:
+        auxiliary_power = meter.profile.auxiliary_w if meter is not None else 0.0
+        avionics_power = AvionicsPower(initial_battery_wh, processor_power_w, auxiliary_power)
     if fuel_rate_l_h is not None:
         if not np.isfinite(fuel_rate_l_h) or fuel_rate_l_h < 0:
             raise ValueError("Расход должен быть конечным и неотрицательным")
@@ -167,6 +176,9 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
         # У всех сценариев карты длительность кратна 5 мс.
         frame_stride = round(scenario.dt_s * 200)
         scenario = replace(scenario, dt_s=0.005)
+    processor_stride = max(1, round(0.05 / scenario.dt_s))
+    computer = (FlightComputer(avionics_power, 1 / (processor_stride * scenario.dt_s))
+                if avionics_power is not None else None)
     for tick, (time_s, state) in enumerate(flight_states(scenario)):
         attitude = rotation(state[6:10])
         if hull_m is not None:
@@ -188,6 +200,10 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
                 raise ValueError("Начальная оболочка с запасом вне свободного объёма")
             stopped_at = time_s
             status = "Полёт прерван: препятствие или граница карты"
+            break
+        if computer is not None and avionics_power.required_wh(time_s) > avionics_power.battery_initial_wh:
+            stopped_at = time_s
+            status = "Полёт прерван: разрядилась бортовая батарея"
             break
         force, moment = scenario.loads(time_s, state)
         mechanics = mechanical_sample(state, body, force, moment)
@@ -225,6 +241,8 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
                     if channel != "mag_ut" or value is not None:
                         series.setdefault(channel, []).append([time_s, value])
             sensors = held.copy()
+        if computer is not None and tick % processor_stride == 0:
+            computer.update(sensors, time_s)
         ground_h = float(ground.height(*state[:2])) if ground is not None else 0.
         frame = {
             "time": time_s, "ned": state[:3].tolist(), "attitude": attitude.tolist(),
@@ -232,6 +250,8 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
             "ground_height_m": ground_h, "agl_m": float(-state[2] - ground_h),
             **mechanics,
         }
+        if computer is not None:
+            frame["avionics"] = computer.readout(time_s)
         if tick % frame_stride == 0:
             samples.append(frame)
     else:
@@ -267,6 +287,8 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
         summary["fuel_used_" + unit] = float(used[-1])
     if battery_log is not None:
         summary["battery"] = battery_energy(battery_log, samples[0]["time"], samples[-1]["time"])
+    if computer is not None:
+        summary["avionics"] = computer.summary(samples[-1]["time"])
     if meter is not None:
         summary["drive"] = meter.summary()
         summary["drive"]["rejected_demand_w"] = rejected_demand_w
@@ -330,6 +352,8 @@ def main():
     parser.add_argument("--instrument-rates", action="store_true",
                         help="интегрировать с шагом 5 мс и записать каналы на проектных частотах")
     parser.add_argument("--battery-log", type=Path, help="журнал time_s,voltage_v,current_a (разряд положителен)")
+    parser.add_argument("--initial-battery-wh", type=float, help="включить расчёт расхода батареи, начальный запас в Вт·ч")
+    parser.add_argument("--processor-w", type=float, default=4.0, help="мощность бортового процессора, Вт")
     fuel = parser.add_mutually_exclusive_group()
     fuel.add_argument("--drive-profile", type=Path, help="нагрузочная характеристика учебного привода маршрута, JSON")
     fuel.add_argument("--fuel-rate-l-h", type=float, help="оценка при заданном постоянном расходе, л/ч")
@@ -344,7 +368,8 @@ def main():
                                field_ned_ut=args.field_ned_ut, instrument_rates=args.instrument_rates, hull_m=args.hull_m,
                                inertial_check=args.inertial_check, fuel_rate_l_h=args.fuel_rate_l_h,
                                battery_log=args.battery_log, surface=args.surface, gnss_outage=args.gnss_outage,
-                               initial_fuel_l=args.initial_fuel_l, drive_profile=args.drive_profile)
+                               initial_fuel_l=args.initial_fuel_l, drive_profile=args.drive_profile,
+                               initial_battery_wh=args.initial_battery_wh, processor_power_w=args.processor_w)
         if args.reference_log is not None:
             replay["comparison"] = compare_recording(args.reference_log, replay["samples"])
         write_replay(args.output, replay)

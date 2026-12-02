@@ -3,18 +3,21 @@
 import argparse
 from bisect import bisect_right
 from dataclasses import replace
+from functools import partial
 from importlib.resources import files
 import json
-from math import cos, isfinite, sin
+from math import acos, cos, isfinite, sin
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import time
 
 import numpy as np
 
+from .gazebo_transport import open_pose_sender
 from .gazebo_world import AIRCRAFT_NAME, WORLD_NAME, gazebo_pose, write_world
 from .geography import MapOrigin
 from .map_flight import simulate_demo, write_replay
@@ -73,7 +76,7 @@ def pose_row(sample):
 
 
 def prepare(directory, *, terrain=None, map_path=None, drive_profile, body_config=None, wind=True,
-            fuel_l=1.0, gnss_outage=None):
+            fuel_l=1.0, battery_wh=10.0, processor_w=4.0, gnss_outage=None):
     directory = Path(directory).resolve()
     if directory.exists():
         raise FileExistsError(f"Каталог уже существует: {directory}. Выберите новый --output-dir")
@@ -95,6 +98,7 @@ def prepare(directory, *, terrain=None, map_path=None, drive_profile, body_confi
         body=load_body(body_config) if body_config else TEST_BODY,
         drive_profile=drive_profile, wind=wind, initial_fuel_l=fuel_l, hull_m=(2, 4, 1),
         field_ned_ut=(20, 0, 40), instrument_rates=True, gnss_outage=gnss_outage,
+        initial_battery_wh=battery_wh, processor_power_w=processor_w,
     )
     replay["terrain_name"] = name
     replay["map_lines"] = map_lines
@@ -130,36 +134,71 @@ def send_pose(gz, frame):
         raise RuntimeError(f"Gazebo не принял положение. Проверьте запуск world.sdf. {detail}".rstrip())
 
 
-def play(directory, *, speed=1.0, rate=5.0):
+def interpolate_pose(frames, times, time_s):
+    """Interpolate along the recorded segment and the shortest quaternion arc."""
+    if time_s >= times[-1]:
+        return frames[-1].tolist()
+    i = bisect_right(times, time_s) - 1
+    before, after = frames[i], frames[i + 1]
+    fraction = (time_s - times[i]) / (times[i + 1] - times[i])
+    position = (1 - fraction) * before[1:4] + fraction * after[1:4]
+    q0, q1 = before[4:], after[4:]
+    alignment = float(np.clip(q0 @ q1, -1, 1))
+    if alignment < 0:
+        q1, alignment = -q1, -alignment
+    if alignment > 0.9995:
+        orientation = (1 - fraction) * q0 + fraction * q1
+    else:
+        angle = acos(alignment)
+        orientation = sin((1 - fraction) * angle) * q0 + sin(fraction * angle) * q1
+    orientation /= np.linalg.norm(orientation)
+    return [time_s, *position.tolist(), *orientation.tolist()]
+
+
+def play(directory, *, speed=1.0, rate=None):
     """Передать кадры в запущенный Gazebo с заданным темпом воспроизведения."""
-    if not all(isfinite(value) and value > 0 for value in (speed, rate)):
+    if not (isfinite(speed) and speed > 0 and (rate is None or isfinite(rate) and rate > 0)):
         raise ValueError("Скорость воспроизведения и частота кадров должны быть положительными")
     gz = shutil.which("gz")
     if gz is None:
         raise RuntimeError("Команда gz не найдена. Установите Gazebo Sim и добавьте его в PATH")
     path = Path(directory) / "flight.json"
     try:
-        frames = json.loads(path.read_text(encoding="utf-8"))["frames"]
-        if not frames or any(len(row) != 8 or not all(isfinite(value) for value in row) for row in frames):
+        frames = np.asarray(json.loads(path.read_text(encoding="utf-8"))["frames"], dtype=float)
+        if frames.ndim != 2 or not len(frames) or frames.shape[1] != 8 or not np.isfinite(frames).all():
             raise ValueError("Ожидаются строки с временем, положением и кватернионом")
-        times = [row[0] for row in frames]
-        if times[0] != 0 or any(a >= b for a, b in zip(times, times[1:])):
+        times = frames[:, 0]
+        if times[0] != 0 or np.any(np.diff(times) <= 0):
             raise ValueError("Время должно начинаться с нуля и строго возрастать")
+        norms = np.linalg.norm(frames[:, 4:], axis=1)
+        if not np.all(np.isfinite(norms) & (norms > 0)):
+            raise ValueError("Нулевой или некорректный кватернион")
+        frames[:, 4:] /= norms[:, None]
     except (ValueError, KeyError, TypeError) as error:
         raise ValueError(f"Некорректная запись {path}: {error}") from error
 
-    send_pose(gz, frames[0])
-    started = time.monotonic()
-    index = 0
-    while index < len(times) - 1:
-        # CLI запускается на каждый кадр. Если запрос занял дольше интервала,
-        # берём актуальный кадр, чтобы не накапливать запаздывание.
-        elapsed = time.monotonic() - started
-        next_time = min(times[-1], max(times[index + 1], times[index] + speed / rate))
-        time.sleep(max(0., next_time / speed - elapsed))
-        now = max(next_time, (time.monotonic() - started) * speed)
-        index = bisect_right(times, now) - 1
-        send_pose(gz, frames[index])
+    native = open_pose_sender(gz)
+    send = native if native is not None else partial(send_pose, gz)
+    if native is None:
+        print("Быстрый транспорт Gazebo недоступен. Используется запуск команды gz для каждого кадра.",
+              file=sys.stderr)
+    interval = 1 / (rate if rate is not None else (30.0 if native is not None else 5.0))
+    duration = times[-1] / speed
+    try:
+        send(frames[0].tolist())
+        started = time.monotonic()
+        elapsed = 0.0
+        while elapsed < duration:
+            target = min(duration, elapsed + interval)
+            time.sleep(max(0., target - (time.monotonic() - started)))
+            elapsed = max(target, time.monotonic() - started)
+            if elapsed >= duration:
+                send(frames[-1].tolist())
+            else:
+                send(interpolate_pose(frames, times, elapsed * speed))
+    finally:
+        if hasattr(send, "close"):
+            send.close()
 
 
 def main(argv=None):
@@ -173,17 +212,20 @@ def main(argv=None):
     build.add_argument("--body-config", type=Path, help="JSON с измеренными массой и инерцией")
     build.add_argument("--calm", action="store_true", help="отключить ветер")
     build.add_argument("--initial-fuel-l", type=float, default=1.0)
+    build.add_argument("--initial-battery-wh", type=float, default=10.0)
+    build.add_argument("--processor-w", type=float, default=4.0)
     build.add_argument("--gnss-outage", type=float, nargs=2, metavar=("FROM", "TO"))
     playback = commands.add_parser("play", help="показать запись в открытой сцене Gazebo")
     playback.add_argument("directory", type=Path)
     playback.add_argument("--speed", type=float, default=1.0, help="множитель темпа воспроизведения")
-    playback.add_argument("--rate", type=float, default=5.0, help="целевая частота команд положения, Гц")
+    playback.add_argument("--rate", type=float, help="частота кадров, Гц (30 через транспорт, 5 через CLI)")
     args = parser.parse_args(argv)
     try:
         if args.command == "prepare":
             status = prepare(
                 args.output_dir, terrain=args.terrain, map_path=args.map, drive_profile=args.drive_profile,
                 body_config=args.body_config, wind=not args.calm, fuel_l=args.initial_fuel_l,
+                battery_wh=args.initial_battery_wh, processor_w=args.processor_w,
                 gnss_outage=args.gnss_outage,
             )
             print(status)

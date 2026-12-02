@@ -9,6 +9,9 @@ description = "Educational rigid-body flight dynamics for the DIAM-20K project"
 requires-python = ">=3.11"
 dependencies = ["numpy>=1.26,<3"]
 
+[project.optional-dependencies]
+gazebo = ["protobuf"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
