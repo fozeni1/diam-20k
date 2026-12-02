@@ -40,6 +40,13 @@ class GazeboFlightTests(unittest.TestCase):
             self.assertEqual(aircraft.findtext("static"), "false")
             self.assertEqual(aircraft.findtext("link/gravity"), "false")
             self.assertIsNone(aircraft.find("link/collision"))
+            # Маршевый двигатель стоит за хвостом, ось толкающего винта направлена вдоль корпуса.
+            propeller = aircraft.find("link/visual[@name='pusher_propeller_visual']")
+            x, y, z, roll, pitch, yaw = map(float, propeller.findtext("pose").split())
+            self.assertLess(x, -1.0)
+            self.assertEqual((y, z, roll, yaw), (0, 0, 0, 0))
+            self.assertAlmostEqual(pitch, np.pi / 2)
+            self.assertIsNotNone(aircraft.find("link/visual[@name='engine_visual']"))
             frames = json.loads((folder / "flight.json").read_text())["frames"]
             np.testing.assert_allclose(list(map(float, aircraft.findtext("pose").split()))[:3], frames[0][1:4])
 

@@ -1,6 +1,6 @@
 """Export the simulator's geometry and aircraft pose to Gazebo Sim (ENU/FLU)."""
 
-from math import atan2, ceil, hypot
+from math import atan2, ceil, hypot, pi
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -13,6 +13,14 @@ WORLD_NAME = "diam20k"
 AIRCRAFT_NAME = "diam20k_aircraft"
 _NED_TO_ENU = np.array(((0, 1, 0), (1, 0, 0), (0, 0, -1)))
 _FLU_TO_FRD = np.diag((1, -1, -1))
+
+# Маршевый ДВС в хвосте с толкающим винтом. Прототип O.S. GF40: четырёхтактный,
+# 40 см³, как и двигатель в описании ДИАМ-20К. Размеры условные, по порядку
+# величины: картер 0,15 м, винт 20 дюймов. На расчёт движения модель не влияет.
+ENGINE_NAME = "O.S. GF40"
+ENGINE_LENGTH_M = 0.15
+ENGINE_RADIUS_M = 0.06
+PROPELLER_RADIUS_M = 0.254
 
 
 def gazebo_pose(sample):
@@ -182,6 +190,21 @@ def _aircraft(world, replay):
     _geometry(link, "tail", "box",
               {"size": _numbers((length * .19, span * .03, height * .46))}, orange,
               pose=(-length * .33, 0, height * .27, 0, 0, 0))
+    # Цилиндры SDF вытянуты вдоль z; поворот на 90° по тангажу кладёт ось вдоль корпуса.
+    along = (0, pi / 2, 0)
+    dark = "0.24 0.29 0.32 1"
+    engine_x = -length / 2 - ENGINE_LENGTH_M / 2 + .02
+    _geometry(link, "engine", "cylinder",
+              {"radius": _numbers((ENGINE_RADIUS_M,)), "length": _numbers((ENGINE_LENGTH_M,))},
+              dark, pose=(engine_x, 0, 0, *along))
+    _geometry(link, "engine_cylinder_head", "box", {"size": _numbers((.07, .07, .11))},
+              "0.62 0.65 0.67 1", pose=(engine_x, 0, ENGINE_RADIUS_M + .04, 0, 0, 0))
+    propeller_x = engine_x - ENGINE_LENGTH_M / 2 - .02
+    _geometry(link, "pusher_propeller", "cylinder",
+              {"radius": _numbers((PROPELLER_RADIUS_M,)), "length": "0.012"},
+              "0.24 0.29 0.32 0.45", pose=(propeller_x, 0, 0, *along))
+    _geometry(link, "propeller_spinner", "ellipsoid", {"radii": _numbers((.05, .03, .03))},
+              orange, pose=(propeller_x - .03, 0, 0, 0, 0, 0))
     if replay.get("pads"):
         for side in (-1, 1):
             _geometry(link, f"skid_{side}", "box",
