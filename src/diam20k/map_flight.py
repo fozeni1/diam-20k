@@ -12,20 +12,22 @@ import numpy as np
 from .avionics import AvionicsPower, FlightComputer
 from .course import plan_course
 from .dynamics import rotation
-from .instruments import battery_energy, compare_recording, downward_range, fuel_usage, readings
-from .inertial_lab import audit_replay
+from .instruments import battery_energy, compare_recording, downward_range, fuel_usage, readings, ultrasonic_range
+from .inertial_lab import audit_replay, causal_replay
 from .flight_audit import mechanical_sample, work_balance, fuel_inventory, obstacle_passes, DriveMeter, load_drive_profile
 from .parameters import load_body
 from .scenarios import GRAVITY_M_S2, SCENARIOS, TEST_BODY, Scenario, flight_states
-from .relief import checked_surface, terrain_layer, utah_surface, lab_surface
+from .relief import checked_surface, landing_surfaces, terrain_layer, utah_surface, lab_surface
 from .geography import MapOrigin
 from .obstacle_map import DEMO_GOAL_NED, DEMO_MAP, DEMO_START_NED
+from .vtol import FINISH_PAD_NORTH_M, START_PAD_NORTH_M, TAKEOFF_S, vtol_scenario
 
 DEMO_ORIGIN = MapOrigin(37.45, -110.61, 1300.0)
 
 # Периоды в тактах по 5 мс для режима записи приборных каналов.
 SENSOR_STRIDES = {"gyro_rad_s": 1, "accel_m_s2": 1, "mag_ut": 4, "baro_pa": 8,
-                  "range_down_m": 4, "dynamic_pressure_pa": 4, "gnss_deg_deg_m": 40, "gnss_velocity_ned_m_s": 40}
+                  "range_down_m": 4, "dynamic_pressure_pa": 4, "gnss_deg_deg_m": 40, "gnss_velocity_ned_m_s": 40,
+                  "ultrasonic_range_m": 4}
 
 
 def crosswind(time_s: float) -> float:
@@ -95,7 +97,9 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
                   world=None, body=TEST_BODY, fuel_log=None, engine_log=None, field_ned_ut=None,
                   instrument_rates=False, hull_m=None, inertial_check=False, fuel_rate_l_h=None, battery_log=None,
                   surface="flat", gnss_outage=None, initial_fuel_l=None, drive_profile=None,
-                  terrain_grid=None, initial_battery_wh=None, processor_power_w=4.0):
+                  terrain_grid=None, initial_battery_wh=None, processor_power_w=4.0, full_cycle=False):
+    if full_cycle and name != "route":
+        raise ValueError("Полный цикл взлёта и посадки доступен для маршрута")
     if drive_profile is not None and (name != "route" or
             any(v is not None for v in (fuel_rate_l_h, fuel_log, engine_log))):
         raise ValueError("Профиль учебного привода применяется к маршруту как отдельный источник расхода")
@@ -122,6 +126,21 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
             raise ValueError("Выберите либо готовую поверхность, либо собственную сетку высот")
         ground, mesh = checked_surface(terrain_grid, world.bounds), terrain_grid
         surface = "custom"
+    pads = []
+    half = None
+    if full_cycle and hull_m is None:
+        hull_m = (2., 4., 1.)
+    if hull_m is not None:
+        half = np.asarray(hull_m, dtype=float) / 2
+        if half.shape != (3,) or not np.all(np.isfinite(half)) or np.any(half <= 0):
+            raise ValueError("Нужны три положительных габарита в метрах")
+        radius = np.linalg.norm(half)
+    if full_cycle:
+        centers = ((START_PAD_NORTH_M, DEMO_START_NED[1]), (FINISH_PAD_NORTH_M, DEMO_GOAL_NED[1]))
+        ground, mesh, pads = landing_surfaces(world.bounds, ground, mesh, centers)
+        floor_d = max(world.bounds.maximum_ned[2], float(-ground.heights.min() + radius + 4))
+        world = replace(world, bounds=replace(world.bounds, maximum_ned=(*world.bounds.maximum_ned[:2], floor_d)))
+        inertial_check = True
     if gnss_outage is not None:
         start, end = gnss_outage
         if not np.isfinite([start, end]).all() or not 0 <= start < end:
@@ -132,7 +151,7 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
         if field_ned_ut.shape != (3,) or not np.all(np.isfinite(field_ned_ut)):
             raise ValueError("Магнитное поле должно иметь три конечные компоненты NED")
 
-    def wind_at(time_s):
+    def route_wind(time_s):
         east = 0.0
         if wind and name == "route":
             east = crosswind(time_s)
@@ -140,8 +159,16 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
             east = 5.0
         return (0.0, east, 0.0)
 
+    cycle = None
+    def wind_at(time_s):
+        if cycle is None:
+            return route_wind(time_s)
+        return route_wind(time_s - cycle.cruise_start_s) if cycle.phase(time_s) == "cruise" else (0., 0., 0.)
+
     if name == "route":
-        scenario = route_scenario(world, body, wind_at)
+        scenario = route_scenario(world, body, route_wind)
+        if full_cycle:
+            scenario, cycle = vtol_scenario(scenario, pads[0]["height_m"], pads[1]["height_m"], half[2])
     elif name == "free-fall":
         # Исходный тест начинается на 1000 м, выше верхней границы полигона.
         scenario = SCENARIOS[name](body, altitude_m=120, duration_s=4)
@@ -157,11 +184,7 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
         raise ValueError("Начальное положение вне свободного объёма полигона")
 
     previous_rotation = rotation(scenario.initial_state[6:10])
-    if hull_m is not None:
-        half = np.asarray(hull_m, dtype=float) / 2
-        if half.shape != (3,) or not np.all(np.isfinite(half)) or np.any(half <= 0):
-            raise ValueError("Нужны три положительных габарита в метрах")
-        radius = np.linalg.norm(half)
+    if half is not None:
         if not collision_map.envelope_free(previous, previous, abs(previous_rotation) @ half):
             raise ValueError("Габаритная оболочка в начальной точке выходит за свободный объём")
     samples = []
@@ -181,7 +204,8 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
                 if avionics_power is not None else None)
     for tick, (time_s, state) in enumerate(flight_states(scenario)):
         attitude = rotation(state[6:10])
-        if hull_m is not None:
+        phase = cycle.phase(time_s) if cycle else None
+        if half is not None:
             # Огибающая при линейном переносе и кратчайшем повороте между отсчётами.
             angle = np.arccos(np.clip((np.trace(previous_rotation.T @ attitude) - 1) / 2, -1, 1))
             extents = np.maximum(abs(previous_rotation) @ half, abs(attitude) @ half)
@@ -189,7 +213,16 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
             free = collision_map.envelope_free(previous, state[:3], extents)
         else:
             free = collision_map.is_segment_free(previous, state[:3])
-        if ground is not None and ground.clearance_bound(previous, state[:3], extents + 3.) <= 0:
+        contact_pad = pads[0] if phase == "takeoff" else pads[-1] if phase in ("landing", "landed") else None
+        pad_contact = contact_pad is not None and all(
+            np.hypot(point[0] - contact_pad["north_m"], point[1] - contact_pad["east_m"]) <= 2.
+            for point in (previous, state)
+        )
+        terrain_collision = False
+        if ground is not None:
+            slack, tolerance = (0., -1e-5) if pad_contact else (3., 0.)
+            terrain_collision = ground.clearance_bound(previous, state[:3], extents + slack) <= tolerance
+        if terrain_collision:
             if not samples:
                 raise ValueError("Стартовая оболочка с запасом касается рельефа")
             stopped_at = time_s
@@ -212,7 +245,8 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
             stopped_at = time_s
             status = "Полёт прерван: топлива недостаточно для следующего шага"
             break
-        if meter is not None:
+        horizontal_drive = cycle is None or TAKEOFF_S <= time_s <= cycle.landing_start_s
+        if meter is not None and horizontal_drive:
             required = meter.profile.demand_at(max(meter.last_power, mechanics["external_power_w"]))
             if tick and required > meter.profile.shaft_w[-1]:
                 rejected_demand_w = required
@@ -225,6 +259,8 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
                 status = "Полёт прерван: топлива недостаточно для следующего шага"
                 break
             mechanics.update(charge)
+        elif meter is not None:
+            mechanics.update(shaft_demand_w=0., fuel_rate_l_h=0., fuel_used_l=float(meter.used_l))
         previous_rotation = attitude
         previous = state[:3]
         wind_ned = wind_at(time_s)
@@ -232,9 +268,15 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
         # Эталон для разбора берём до пропуска GNSS. В журнал прибора пропуск попадёт как null.
         geo, velocity = sensors["gnss_deg_deg_m"], sensors["gnss_velocity_ned_m_s"]
         sensors["range_down_m"] = downward_range(world, state[:3], attitude, ground)
+        if full_cycle and tick % SENSOR_STRIDES["ultrasonic_range_m"] == 0:
+            sensors["ultrasonic_range_m"] = ultrasonic_range(
+                world, state[:3], attitude, ground, mounting_down_m=max(0., half[2] - .10),
+            )
         if instrument_rates:
             outage = gnss_outage is not None and gnss_outage[0] <= time_s < gnss_outage[1]
             for channel, stride in SENSOR_STRIDES.items():
+                if channel == "ultrasonic_range_m" and not full_cycle:
+                    continue
                 if tick % stride == 0:
                     value = None if outage and channel.startswith("gnss_") else sensors[channel]
                     held[channel] = value
@@ -252,11 +294,19 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
         }
         if computer is not None:
             frame["avionics"] = computer.readout(time_s)
+        if phase is not None:
+            frame["phase"] = phase
         if tick % frame_stride == 0:
             samples.append(frame)
     else:
         status = "Сценарий завершён"
-        if name == "route":
+        if cycle is not None:
+            landed = (np.linalg.norm(previous - cycle.goal_ned) < .02
+                      and np.linalg.norm(state[3:6]) < .02)
+            status = "Посадка завершена" if landed else "Расчёт завершён без подтверждения посадки"
+            if not landed:
+                frame["phase"] = "landing"
+        elif name == "route":
             status = ("Маршрут завершён" if np.linalg.norm(previous - DEMO_GOAL_NED) < 1
                       else "Время расчёта истекло, цель не достигнута")
 
@@ -275,6 +325,8 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
     summary["first_rejected_s"] = stopped_at
     if inertial_check:
         summary.update(audit_replay(samples, series, origin))
+    if full_cycle:
+        summary.update(causal_replay(samples, series, origin))
     summary["fuel_used_kg"] = None
     summary["fuel_used_l"] = None
     if fuel_log is not None and engine_log is not None:
@@ -291,6 +343,8 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
         summary["avionics"] = computer.summary(samples[-1]["time"])
     if meter is not None:
         summary["drive"] = meter.summary()
+        if cycle is not None:
+            summary["drive"]["auxiliary_wh"] = meter.profile.auxiliary_w * summary["duration_s"] / 3600
         summary["drive"]["rejected_demand_w"] = rejected_demand_w
         summary["fuel_used_l"] = samples[-1]["fuel_used_l"]
     estimate = None
@@ -305,18 +359,24 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
         status += (" · нехватка топлива" if inventory["shortfall_l"][0] > 0 else " · возможна нехватка топлива")
     if drive_profile is not None and summary["drive"]["unserved_wh"] > 0:
         status += " · превышена доступная мощность учебного привода"
+    # Vertical legs have constant northing. The obstacle audit uses the
+    # strictly northbound cruise section, while the collision guard checks all phases.
+    pass_samples = samples if cycle is None else [
+        row for row in samples if cycle.cruise_start_s <= row["time"] <= cycle.cruise_end_s
+    ] or samples[-1:]
     return {
         "fuel_estimate": estimate, "inventory": inventory,
         "relief": terrain_layer(origin, world.bounds) if surface in ("flat", "utah") else None,
         "surface": surface, "terrain_grid": mesh, "gnss_outage": gnss_outage,
-        "passes": obstacle_passes(samples, world, blockers),
+        "passes": obstacle_passes(pass_samples, world, blockers),
         "scenario": scenario.title, "mass_kg": body.mass_kg,
         "hull_m": None if hull_m is None else list(hull_m),
         "test_body": body is TEST_BODY, "sensor_series": series,
         "fuel_source": ("Расчёт по учебной нагрузочной характеристике" if drive_profile is not None else
                         "журнал режимов и удельного расхода" if engine_log else
                         "журнал расходомера" if fuel_log else None),
-        **asdict(world), "blockers": blockers, "goal": DEMO_GOAL_NED if name == "route" else None,
+        **asdict(world), "blockers": blockers, "pads": pads,
+        "goal": cycle.goal_ned if cycle else DEMO_GOAL_NED if name == "route" else None,
         "samples": samples, "status": status,
         "summary": summary,
     }
@@ -345,6 +405,7 @@ def main():
     parser.add_argument("--calm", action="store_true", help="воспроизвести маршрут в штиль")
     parser.add_argument("--reference-log", type=Path, help="синхронные измерения высоты и скорости в NED")
     parser.add_argument("--scenario", choices=["route", *SCENARIOS], default="route")
+    parser.add_argument("--full-cycle", action="store_true", help="взлёт, маршрут и посадка на площадку")
     parser.add_argument("--hull-m", type=float, nargs=3, metavar=("L", "B", "H"),
                         help="габариты учебной оболочки вокруг ЦМ, м")
     parser.add_argument("--body-config", type=Path, help="JSON с измеренными массой и тензором инерции")
@@ -369,7 +430,8 @@ def main():
                                inertial_check=args.inertial_check, fuel_rate_l_h=args.fuel_rate_l_h,
                                battery_log=args.battery_log, surface=args.surface, gnss_outage=args.gnss_outage,
                                initial_fuel_l=args.initial_fuel_l, drive_profile=args.drive_profile,
-                               initial_battery_wh=args.initial_battery_wh, processor_power_w=args.processor_w)
+                               initial_battery_wh=args.initial_battery_wh, processor_power_w=args.processor_w,
+                               full_cycle=args.full_cycle)
         if args.reference_log is not None:
             replay["comparison"] = compare_recording(args.reference_log, replay["samples"])
         write_replay(args.output, replay)

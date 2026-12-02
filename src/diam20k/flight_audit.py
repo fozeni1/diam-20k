@@ -149,9 +149,10 @@ class DriveMeter:
 
     def summary(self):
         p = self.profile
+        duration_s = self.last_time - self.first_time if self.first_time is not None else 0.
         return {"base_shaft_w": p.base_w, "efficiency": p.efficiency, "max_shaft_w": float(p.shaft_w[-1]),
                 "peak_demand_w": float(self.peak_w), "unserved_wh": float(self.missing_wh),
-                "auxiliary_w": p.auxiliary_w, "auxiliary_wh": float((self.last_time-self.first_time)*p.auxiliary_w/3600)}
+                "auxiliary_w": p.auxiliary_w, "auxiliary_wh": float(duration_s*p.auxiliary_w/3600)}
 
 
 def lab_drive(path, samples):

@@ -182,6 +182,16 @@ def _aircraft(world, replay):
     _geometry(link, "tail", "box",
               {"size": _numbers((length * .19, span * .03, height * .46))}, orange,
               pose=(-length * .33, 0, height * .27, 0, 0, 0))
+    if replay.get("pads"):
+        for side in (-1, 1):
+            _geometry(link, f"skid_{side}", "box",
+                      {"size": _numbers((length * .75, height * .055, height * .05))},
+                      "0.24 0.29 0.32 1", pose=(0, side * span * .075, -height * .475, 0, 0, 0))
+            for fore in (-1, 1):
+                _geometry(link, f"skid_support_{fore}_{side}", "box",
+                          {"size": _numbers((height * .05, height * .05, height * .28))},
+                          "0.24 0.29 0.32 1",
+                          pose=(fore * length * .22, side * span * .075, -height * .33, 0, 0, 0))
     for fore in (-1, 1):
         for side in (-1, 1):
             _geometry(link, f"rotor_{fore}_{side}", "cylinder",
@@ -251,6 +261,12 @@ def write_world(directory, replay, origin):
         link = _model(world, f"training_obstacle_{i:02}", pose)
         _geometry(link, "box", "box", {"size": _numbers((e1 - e0, n1 - n0, d1 - d0))},
                   "0.78 0.44 0.24 1", collision=True)
+
+    for i, pad in enumerate(replay.get("pads", []), 1):
+        link = _model(world, f"vtol_pad_{i}", (pad["east_m"], pad["north_m"], pad["height_m"] - .02, 0, 0, 0))
+        _geometry(link, "pad", "cylinder", {"radius": str(pad["radius_m"]), "length": "0.04"},
+                  "0.80 0.85 0.82 1")
+        _geometry(link, "center", "cylinder", {"radius": "1.5", "length": "0.05"}, "0.15 0.43 0.39 1")
 
     _aircraft(world, replay)
     _gui(world, bounds)

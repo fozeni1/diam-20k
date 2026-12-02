@@ -30,6 +30,11 @@
   #navPlot {width:100%;height:130px;display:block} #navLegend {font-size:13px;color:#415a50}
   #profile { display:block; width:100%; height:70px; }
   .controls { display:flex; gap:10px; align-items:center; flex-wrap:wrap; padding:12px 16px; }
+  #phaseBar { border-top:1px solid #d4dacf; padding:10px 16px; }
+  #phaseNow { color:#175548; font-size:17px; }
+  #phaseButtons { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
+  #phaseButtons button { font-size:13px; }
+  #phaseButtons [aria-current="step"] { background:#e4efe8; border-color:#337366; color:#164c44; }
   button,select { font:inherit; background:#fffefa; color:inherit; border:1px solid #adbcb1; border-radius:6px; padding:7px 11px; cursor:pointer; }
   button:focus-visible,select:focus-visible,summary:focus-visible { outline:3px solid #d29a34; }
   #play { background:#175548; color:white; min-width:78px; }
@@ -57,6 +62,10 @@
     <input id="seek" type="range" min="0" step="1" value="0" aria-label="Позиция воспроизведения">
     <output id="time" for="seek"></output>
   </div>
+  <div id="phaseBar" hidden>
+    <p>Этап полёта <strong id="phaseNow"></strong></p>
+    <div id="phaseButtons" role="group" aria-label="Перейти к этапу полёта"></div>
+  </div>
   <p id="caption"></p></section>
   <aside><h2>Топливо за полёт</h2><strong id="fuelTotal" class="number"></strong>
   <p id="fuelMethod"></p><p id="fuelBasis" class="fuelDetail"></p>
@@ -72,6 +81,7 @@
     <p id="processorSensors" class="fuelDetail"></p>
   </section>
   <h2 class="divider">Высота над поверхностью</h2><output id="heightNow"></output>
+  <p id="ultrasonicNow" class="fuelDetail" hidden></p>
   <canvas id="profile" aria-label="Вертикальный зазор от центра до земли по времени"></canvas></aside></div>
   <details id="results">
     <summary>Итоги полёта</summary>
@@ -114,9 +124,14 @@ function metric(parent, label) {
 }
 const cells = fields.map(label => metric(telemetry, label));
 const instruments = document.querySelector('#instruments');
+const pads = data.pads ?? [];
+const fullCycle = pads.length > 0;
+const ultrasonicNow = document.querySelector('#ultrasonicNow');
+ultrasonicNow.hidden = !fullCycle;
 const instrumentCells = ['Гироскоп · рад/с', 'Акселерометр · м/с²', 'Магнитометр · мкТл',
   'Барометр · Па', 'Скоростной напор · Па', 'GNSS · широта, долгота, высота (м)',
   'GNSS · скорость NED, м/с', 'Дальномер вниз, м'].map(label => metric(instruments, label));
+const ultrasonic = fullCycle ? metric(instruments, 'Ультразвук вниз · диапазон 0,02–5 м') : null;
 document.querySelector('#model').textContent = data.scenario + ' · ' +
   (data.test_body ? 'проверочное тело' : 'механические параметры из файла') + ', ' + data.mass_kg + ' кг · ' +
   (data.hull_m ? 'оболочка ' + data.hull_m.join(' × ') + ' м' : 'проверка центра') + ' · запас 3 м';
@@ -139,6 +154,11 @@ const fixAge = insPosition ? metric(instruments, 'Возраст последн�
 const incrementError = insPosition ? metric(instruments, 'Ошибка смещения после этой отметки, м') : null;
 const reconError = insPosition ? metric(instruments, 'Ошибка восстановления по соседним отметкам GNSS, м') : null;
 const report = data.summary;
+const onlineINS = Number.isFinite(report.ins_online_max_error_m);
+const onlineCells = onlineINS ? [
+  'Положение по бортовой ИНС · N, E, D, м', 'Скорость по бортовой ИНС · N, E, D, м/с',
+  'Возраст отметки GNSS в бортовой ИНС, с', 'Ошибка положения бортовой ИНС, м',
+].map(label => metric(instruments, label)) : [];
 const format = new Intl.NumberFormat('ru-RU', {maximumFractionDigits: 2});
 const energy = new Intl.NumberFormat('ru-RU', {maximumFractionDigits: 4});
 const avionics = report.avionics;
@@ -224,6 +244,11 @@ if (insPosition) {
   metric(metrics, 'Наибольшая ошибка смещения от последней отметки').textContent =
     report.ins_increment_max_m === null ? 'Нет исходной отметки' : format.format(report.ins_increment_max_m) + ' м';
 }
+if (onlineINS) {
+  metric(metrics, 'Макс. ошибка бортовой ИНС').textContent = format.format(report.ins_online_max_error_m) + ' м';
+  metric(metrics, 'Ошибка бортовой ИНС в последнем кадре').textContent =
+    format.format(report.ins_online_final_error_m) + ' м';
+}
 const balance = report.work_balance;
 metric(metrics, 'Работа внешних сил и моментов без тяжести').textContent = format.format(balance.external_work_j) + ' Дж';
 metric(metrics, 'Изменение механической энергии').textContent = format.format(balance.energy_change_j) + ' Дж';
@@ -238,6 +263,22 @@ if (data.comparison) {
 const samples = data.samples;
 const last = samples.length - 1;
 const duration = samples[last].time;
+const phaseBar = document.querySelector('#phaseBar');
+const phaseNow = document.querySelector('#phaseNow');
+const phaseButtons = document.querySelector('#phaseButtons');
+const phaseLabels = {takeoff:'Взлёт', acceleration:'Разгон', cruise:'Маршрут',
+  approach:'Заход', landing:'Посадка', landed:'Приземление'};
+const phaseJumps = new Map();
+for (const [index, row] of samples.entries()) {
+  if (!Object.hasOwn(phaseLabels, row.phase) || phaseJumps.has(row.phase)) continue;
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = phaseLabels[row.phase] + ' · ' + format.format(row.time) + ' с';
+  button.addEventListener('click', () => { stop(); position = index; update(); });
+  phaseButtons.append(button);
+  phaseJumps.set(row.phase, button);
+}
+phaseBar.hidden = phaseJumps.size === 0;
 seek.max = last;
 let topView = true;
 const terrain = data.relief;
@@ -257,6 +298,7 @@ if (terrain) {
     if (data.map_source?.attribution) caption.append(' ' + data.map_source.attribution);
   }
 } else caption.textContent = 'Для этих координат локальной подложки нет. Показана схема полигона.';
+if (fullCycle) caption.append(' Кольца отмечают площадки взлёта и посадки.');
 let playing = false;
 let position = 0;
 let atEnd = false;
@@ -384,6 +426,27 @@ function draw() {
       if (order >= 0) ctx.fillText(`№${order + 1} · ${-center[2]} м`, x, y + 4);
     }
 
+    for (const [i, pad] of pads.entries()) {
+      const [x, y] = project([pad.north_m, pad.east_m, -pad.height_m]);
+      ctx.beginPath();
+      ctx.arc(x, y, Math.max(8, pad.radius_m * scale), 0, Math.PI * 2);
+      ctx.strokeStyle = '#fff4de';
+      ctx.fillStyle = '#164c44';
+      ctx.lineWidth = 2;
+      ctx.fill();
+      ctx.stroke();
+      ctx.font = '12px system-ui';
+      ctx.textAlign = 'center';
+      ctx.strokeStyle = '#172c26';
+      ctx.lineWidth = 3;
+      const label = i === 0 ? 'Площадка взлёта' : 'Площадка посадки';
+      const inset = ctx.measureText(label).width / 2 + 5;
+      const labelX = Math.min(width - inset, Math.max(inset, x));
+      ctx.strokeText(label, labelX, y + 23);
+      ctx.fillStyle = '#fff4de';
+      ctx.fillText(label, labelX, y + 23);
+    }
+
     ctx = canvas.getContext('2d');
   }
   ctx.drawImage(background, 0, 0, width, height);
@@ -394,7 +457,7 @@ function draw() {
   const [north, east] = sample.ned;
   path([[north,east,-sample.ground_height_m], sample.ned], '#bed5db');
 
-  if (data.goal) {
+  if (data.goal && !fullCycle) {
     const [goalX, goalY] = project(data.goal);
     ctx.strokeStyle = '#f3e8c7';
     ctx.strokeRect(goalX - 4, goalY - 4, 8, 8);
@@ -442,16 +505,28 @@ function altitudeProfile() {
   pen.beginPath(); pen.arc(x(position),y(position),4,0,2*Math.PI); pen.fillStyle='#9f4b2c'; pen.fill();
 }
 const navChart = document.querySelector('#navChart');
-navChart.hidden = !insPosition;
+navChart.hidden = !insPosition && !onlineINS;
 const navPlot = document.querySelector('#navPlot');
-if (!data.gnss_outage) document.querySelector('#navLegend').textContent =
-  'Зелёная линия — ошибка смещения от последней отметки GNSS. Оранжевая — ошибка восстановления по двум отметкам.';
+const navLegend = [];
+const navSeries = [];
+if (insPosition) {
+  navLegend.push('Зелёная линия — ошибка смещения от последней отметки GNSS. Оранжевая — ошибка восстановления по двум отметкам.');
+  navSeries.push(['ins_increment_error_m','#207663'], ['reconstruction_error_m','#bd642f']);
+}
+if (onlineINS) {
+  navLegend.push('Синяя линия — ошибка текущей оценки бортовой ИНС.');
+  navSeries.push(['ins_online_error_m','#2459a0']);
+}
+if (data.gnss_outage) navLegend.push('Затенён интервал потери GNSS.');
+document.querySelector('#navLegend').textContent = navLegend.join(' ');
+navPlot.setAttribute('aria-label', 'Ошибки оценки положения в метрах');
 function navigationPlot() {
-  if (!insPosition || !navPlot.clientWidth) return;
+  if (!navSeries.length || !navPlot.clientWidth) return;
   const w = navPlot.clientWidth, h = 130, margin = 42;
   navPlot.width=w; navPlot.height=h;
   const pen=navPlot.getContext('2d');
-  const max=Math.max(.01,report.ins_increment_max_m || 0, report.reconstruction_max_m || 0);
+  const max=Math.max(.01,report.ins_increment_max_m || 0, report.reconstruction_max_m || 0,
+                     report.ins_online_max_error_m || 0);
   const x=t=>margin+(w-margin-10)*t/(duration || 1);
   const y=err=>h-23-(h-38)*err/max;
   if (data.gnss_outage) {
@@ -461,10 +536,10 @@ function navigationPlot() {
   pen.font='12px system-ui'; pen.fillStyle='#415a50';
   pen.fillText(format.format(max)+' м',0,15); pen.fillText('0 м',0,h-20);
   pen.fillText('0 с',margin,h-4); pen.textAlign='right'; pen.fillText(format.format(duration)+' с',w-5,h-4);
-  for (const [key,color] of [['ins_increment_error_m','#207663'],['reconstruction_error_m','#bd642f']]) {
+  for (const [key,color] of navSeries) {
     let active=false; pen.beginPath();
     for (const row of samples) {
-      if (row[key] === null) { active=false; continue; }
+      if (!Number.isFinite(row[key])) { active=false; continue; }
       if (active) pen.lineTo(x(row.time),y(row[key])); else pen.moveTo(x(row.time),y(row[key]));
       active=true;
     }
@@ -477,6 +552,12 @@ function update() {
   seek.value = position;
   const row = samples[position];
   document.querySelector('#heightNow').textContent = format.format(row.agl_m) + ' м';
+  if (phaseJumps.size && phaseNow.textContent !== phaseLabels[row.phase]) {
+    phaseNow.textContent = phaseLabels[row.phase] ?? '—';
+    for (const [phase, button] of phaseJumps) {
+      button.setAttribute('aria-current', phase === row.phase ? 'step' : 'false');
+    }
+  }
   document.querySelector('#fuelNow').textContent = logged ? 'К текущему кадру: ' +
     format.format(1000*(volume ? row.fuel_used_l : row.fuel_used_kg)) + unit :
     estimate ? 'Оценка к текущему кадру: ' + interval(estimate.rate_l_h.map(r => r*row.time/3.6)) + ' мл' : '';
@@ -507,13 +588,26 @@ function update() {
     incrementError.textContent = row.ins_increment_error_m === null ? 'Нет отметки' : row.ins_increment_error_m.toFixed(3);
     insError.textContent = samples[position].ins_error_m.toFixed(2);
   }
-  const sensor = samples[position].sensors;
+  if (onlineINS) {
+    const vector = values => values ? values.map(v => format.format(v)).join(' · ') : '—';
+    const number = value => Number.isFinite(value) ? format.format(value) : '—';
+    const onlineValues = [vector(row.ins_position_ned_m), vector(row.ins_velocity_ned_m_s),
+      row.ins_fix_age_s == null ? 'Нет отметки' : number(row.ins_fix_age_s), number(row.ins_online_error_m)];
+    onlineCells.forEach((cell, i) => { cell.textContent = onlineValues[i]; });
+  }
+  const sensor = row.sensors;
   const channels = [sensor.gyro_rad_s, sensor.accel_m_s2, sensor.mag_ut, sensor.baro_pa,
     sensor.dynamic_pressure_pa, sensor.gnss_deg_deg_m, sensor.gnss_velocity_ned_m_s, sensor.range_down_m];
   channels.forEach((v, i) => {
     instrumentCells[i].textContent = v === null ? (i === 7 ? 'Нет отражения в пределах 40 м' : i === 2 ? 'Поле не задано' : 'Нет спутниковой отметки') :
       Array.isArray(v) ? v.map(x => x.toFixed(i === 5 ? 6 : 3)).join(' · ') : v.toFixed(2);
   });
+  if (ultrasonic) {
+    const distance = sensor.ultrasonic_range_m;
+    const reading = Number.isFinite(distance) ? format.format(distance) + ' м' : 'Нет показания';
+    ultrasonic.textContent = reading;
+    ultrasonicNow.textContent = 'Ультразвук вниз · ' + reading;
+  }
   const {geo: [lat, lon, height], ned, velocity: [vn, ve, vd], attitude, time: t} = samples[position];
   const degrees = angle => angle * 180 / Math.PI;
   const heading = (degrees(Math.atan2(attitude[1][0], attitude[0][0])) + 360) % 360;

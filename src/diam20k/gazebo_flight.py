@@ -76,7 +76,7 @@ def pose_row(sample):
 
 
 def prepare(directory, *, terrain=None, map_path=None, drive_profile, body_config=None, wind=True,
-            fuel_l=1.0, battery_wh=10.0, processor_w=4.0, gnss_outage=None):
+            fuel_l=1.0, battery_wh=10.0, processor_w=4.0, gnss_outage=None, full_cycle=False):
     directory = Path(directory).resolve()
     if directory.exists():
         raise FileExistsError(f"Каталог уже существует: {directory}. Выберите новый --output-dir")
@@ -99,6 +99,7 @@ def prepare(directory, *, terrain=None, map_path=None, drive_profile, body_confi
         drive_profile=drive_profile, wind=wind, initial_fuel_l=fuel_l, hull_m=(2, 4, 1),
         field_ned_ut=(20, 0, 40), instrument_rates=True, gnss_outage=gnss_outage,
         initial_battery_wh=battery_wh, processor_power_w=processor_w,
+        full_cycle=full_cycle,
     )
     replay["terrain_name"] = name
     replay["map_lines"] = map_lines
@@ -106,6 +107,12 @@ def prepare(directory, *, terrain=None, map_path=None, drive_profile, body_confi
     recording = {"terrain": name, "source": source, "status": replay["status"],
                  "map_source": map_source,
                  "frames": [pose_row(sample) for sample in replay["samples"]]}
+    if full_cycle:
+        recording["phases"] = [
+            {"name": frame["phase"], "time_s": frame["time"]}
+            for i, frame in enumerate(replay["samples"])
+            if i == 0 or replay["samples"][i - 1]["phase"] != frame["phase"]
+        ]
     directory.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".gazebo-flight-", dir=directory.parent) as temp:
         run = Path(temp) / "run"
@@ -155,7 +162,7 @@ def interpolate_pose(frames, times, time_s):
     return [time_s, *position.tolist(), *orientation.tolist()]
 
 
-def play(directory, *, speed=1.0, rate=None):
+def play(directory, *, speed=1.0, rate=None, phase=None, follow=False):
     """Передать кадры в запущенный Gazebo с заданным темпом воспроизведения."""
     if not (isfinite(speed) and speed > 0 and (rate is None or isfinite(rate) and rate > 0)):
         raise ValueError("Скорость воспроизведения и частота кадров должны быть положительными")
@@ -164,7 +171,8 @@ def play(directory, *, speed=1.0, rate=None):
         raise RuntimeError("Команда gz не найдена. Установите Gazebo Sim и добавьте его в PATH")
     path = Path(directory) / "flight.json"
     try:
-        frames = np.asarray(json.loads(path.read_text(encoding="utf-8"))["frames"], dtype=float)
+        recording = json.loads(path.read_text(encoding="utf-8"))
+        frames = np.asarray(recording["frames"], dtype=float)
         if frames.ndim != 2 or not len(frames) or frames.shape[1] != 8 or not np.isfinite(frames).all():
             raise ValueError("Ожидаются строки с временем, положением и кватернионом")
         times = frames[:, 0]
@@ -176,6 +184,24 @@ def play(directory, *, speed=1.0, rate=None):
         frames[:, 4:] /= norms[:, None]
     except (ValueError, KeyError, TypeError) as error:
         raise ValueError(f"Некорректная запись {path}: {error}") from error
+
+    if phase is not None:
+        phases = recording.get("phases", [])
+        index = next((i for i, mark in enumerate(phases) if mark["name"] == phase), None)
+        if index is None:
+            raise ValueError("Этой фазы в записи нет. Выберите запись, созданную с --full-cycle")
+        begin = phases[index]["time_s"]
+        end = phases[index + 1]["time_s"] if index + 1 < len(phases) else times[-1]
+        frames = frames[np.searchsorted(times, begin):np.searchsorted(times, end, side="right")].copy()
+        if not len(frames):
+            raise ValueError("В выбранной фазе нет кадров")
+        times = frames[:, 0]
+        times -= times[0]
+    if follow:
+        track = (f'track_mode: FOLLOW follow_target {{name: "{AIRCRAFT_NAME}"}} '
+                 "follow_offset {x: -14 y: -10 z: 6} follow_pgain: 0.1 track_pgain: 0.15")
+        subprocess.run([gz, "topic", "-t", "/gui/track", "-m", "gz.msgs.CameraTrack", "-p", track],
+                       check=True, timeout=5)
 
     native = open_pose_sender(gz)
     send = native if native is not None else partial(send_pose, gz)
@@ -215,10 +241,13 @@ def main(argv=None):
     build.add_argument("--initial-battery-wh", type=float, default=10.0)
     build.add_argument("--processor-w", type=float, default=4.0)
     build.add_argument("--gnss-outage", type=float, nargs=2, metavar=("FROM", "TO"))
+    build.add_argument("--full-cycle", action="store_true", help="взлёт, маршрут и вертикальная посадка")
     playback = commands.add_parser("play", help="показать запись в открытой сцене Gazebo")
     playback.add_argument("directory", type=Path)
     playback.add_argument("--speed", type=float, default=1.0, help="множитель темпа воспроизведения")
     playback.add_argument("--rate", type=float, help="частота кадров, Гц (30 через транспорт, 5 через CLI)")
+    playback.add_argument("--phase", choices=("takeoff", "landing"), help="показать только взлёт или посадку")
+    playback.add_argument("--follow", action="store_true", help="направить камеру на аппарат")
     args = parser.parse_args(argv)
     try:
         if args.command == "prepare":
@@ -226,14 +255,14 @@ def main(argv=None):
                 args.output_dir, terrain=args.terrain, map_path=args.map, drive_profile=args.drive_profile,
                 body_config=args.body_config, wind=not args.calm, fuel_l=args.initial_fuel_l,
                 battery_wh=args.initial_battery_wh, processor_w=args.processor_w,
-                gnss_outage=args.gnss_outage,
+                gnss_outage=args.gnss_outage, full_cycle=args.full_cycle,
             )
             print(status)
             print(args.output_dir.resolve() / "world.sdf")
             print(args.output_dir.resolve() / "flight.html")
         else:
-            play(args.directory, speed=args.speed, rate=args.rate)
-    except (ValueError, OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            play(args.directory, speed=args.speed, rate=args.rate, phase=args.phase, follow=args.follow)
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"{error}\n")
 
 

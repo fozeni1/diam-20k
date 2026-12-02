@@ -27,27 +27,44 @@ def readings(state, force_body_n, body, origin, wind_ned, field_ned_ut=None):
     }
 
 
-def downward_range(world, position, attitude, surface=None):
-    """Расстояние по оси +Z корпуса до первого объекта или земли, до 40 м."""
-    direction = attitude[:, 2]
-    end = position + 40.0 * direction
+def _downward_hit(world, position, direction, maximum_m, surface):
+    end = position + maximum_m * direction
     hits = []
     ground = None
     if surface is not None:
         fraction = surface.first_hit(position, end)
         if fraction is not None:
-            ground = 40.0 * fraction
+            ground = maximum_m * fraction
     elif direction[2] > 0:
         ground = -position[2] / direction[2]
-    if ground is not None and 0 <= ground <= 40:
+    if ground is not None and 0 <= ground <= maximum_m:
         point = position + ground * direction
         if all(world.bounds.minimum_ned[i] <= point[i] <= world.bounds.maximum_ned[i] for i in (0, 1)):
             hits.append(ground)
     for box in world.obstacles:
         fraction = box.entry_fraction(position, end)
         if fraction is not None:
-            hits.append(40.0 * fraction)
-    return round(float(min(hits)), 2) if hits else None
+            hits.append(maximum_m * fraction)
+    return float(min(hits)) if hits else None
+
+
+def downward_range(world, position, attitude, surface=None):
+    """Расстояние по оси +Z корпуса до первого объекта или земли, до 40 м."""
+    hit = _downward_hit(world, position, attitude[:, 2], 40.0, surface)
+    return round(hit, 2) if hit is not None else None
+
+
+def ultrasonic_range(world, position, attitude, surface=None, *, mounting_down_m=0.):
+    """Дальность первого эха из точки установки, в пределах 0,02–5 м.
+
+    Идеальный узкий луч вдоль +Z корпуса. При скорости звука 343 м/с
+    время двойного хода равно 2 * дальность / 343. Затухание и отражательные
+    свойства материалов в этой модели не учитываются.
+    """
+    direction = attitude[:, 2]
+    emitter = position + mounting_down_m * direction
+    hit = _downward_hit(world, emitter, direction, 5.0, surface)
+    return hit if hit is not None and hit >= 0.02 else None
 
 
 def fuel_usage(path, times, *, engine=False):

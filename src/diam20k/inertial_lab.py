@@ -1,4 +1,4 @@
-"""Послеполётное сравнение инерциального счисления с траекторией сценария."""
+"""Инерциальное счисление в полёте и послеполётное сравнение с траекторией."""
 
 import numpy as np
 
@@ -17,26 +17,115 @@ def bmi088_samples(gyro, accel, rng):
             digitize(accel, 175e-6 * GRAVITY_M_S2, 6 * GRAVITY_M_S2))
 
 
+def _imu_interval(angle, rotation, left_force, right_force):
+    x, y, z = angle
+    skew = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
+    theta = np.linalg.norm(angle)
+    # Через sinc формула Родрига работает и при нулевом угле.
+    increment = (np.eye(3) + np.sinc(theta / np.pi) * skew +
+                 0.5 * np.sinc(theta / (2*np.pi))**2 * (skew @ skew))
+    next_rotation = rotation @ increment
+    accel = (rotation @ left_force + next_rotation @ right_force) / 2
+    accel[2] += GRAVITY_M_S2
+    return next_rotation, accel
+
+
 def displacement(time, gyro, specific_force, initial_rotation, initial_velocity):
     """Смещение NED по синхронной записи IMU, известной начальной ориентации и скорости."""
-    angles = np.diff(time)[:, None] * (gyro[1:] + gyro[:-1]) / 2
+    dt_s = np.diff(time)
+    angles = dt_s[:, None] * (gyro[1:] + gyro[:-1]) / 2
     rotation = initial_rotation.copy()
     velocity = initial_velocity.copy()
     positions = np.zeros((len(time), 3))
-    for i, (angle, dt) in enumerate(zip(angles, np.diff(time))):
-        x, y, z = angle
-        skew = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
-        theta = np.linalg.norm(angle)
-        # Через sinc формула Родрига работает и при нулевом угле.
-        increment = (np.eye(3) + np.sinc(theta / np.pi) * skew +
-                     0.5 * np.sinc(theta / (2*np.pi))**2 * (skew @ skew))
-        next_rotation = rotation @ increment
-        accel = (rotation @ specific_force[i] + next_rotation @ specific_force[i+1]) / 2
-        accel[2] += GRAVITY_M_S2
+    for i, (angle, dt) in enumerate(zip(angles, dt_s)):
+        rotation, accel = _imu_interval(angle, rotation, specific_force[i], specific_force[i+1])
         positions[i+1] = positions[i] + velocity * dt + accel * dt**2 / 2
         velocity = velocity + accel * dt
-        rotation = next_rotation
     return positions
+
+
+def _finite_array(value, shape):
+    array = np.array(value, dtype=float, copy=True)
+    if array.shape != shape or not np.isfinite(array).all():
+        raise ValueError(f"Для ИНС нужен массив конечных чисел формы {shape}")
+    return array
+
+
+class LiveINS:
+    """Текущая оценка NED по IMU с коррекцией по свежим отметкам GNSS."""
+
+    def __init__(self, initial_position, initial_rotation, initial_velocity):
+        self._position = _finite_array(initial_position, (3,))
+        self._rotation = _finite_array(initial_rotation, (3, 3))
+        self._velocity = _finite_array(initial_velocity, (3,))
+        self._time = self._last_fix = None
+        self._gyro = self._force = None
+
+    def update(self, time_s, gyro, specific_force, *, gnss_position=None, gnss_velocity=None):
+        """Принять очередную пару IMU и, при наличии, синхронную отметку GNSS.
+
+        Первая пара задаёт время начального состояния. Координаты и скорость
+        GNSS передаются вместе, только в момент выдачи новой отметки.
+        """
+        time_s = float(time_s)
+        if not np.isfinite(time_s) or (self._time is not None and time_s <= self._time):
+            raise ValueError("Время отсчётов ИНС должно быть конечным и строго возрастать")
+        gyro = _finite_array(gyro, (3,))
+        specific_force = _finite_array(specific_force, (3,))
+        if (gnss_position is None) != (gnss_velocity is None):
+            raise ValueError("Отметка GNSS должна содержать положение и скорость")
+        if gnss_position is not None:
+            gnss_position = _finite_array(gnss_position, (3,))
+            gnss_velocity = _finite_array(gnss_velocity, (3,))
+
+        if self._time is not None:
+            dt = time_s - self._time
+            angle = dt * (self._gyro + gyro) / 2
+            self._rotation, accel = _imu_interval(angle, self._rotation, self._force, specific_force)
+            self._position = self._position + self._velocity * dt + accel * dt**2 / 2
+            self._velocity = self._velocity + accel * dt
+        if gnss_position is not None:
+            self._position = gnss_position
+            self._velocity = gnss_velocity
+            self._last_fix = time_s
+        self._time, self._gyro, self._force = time_s, gyro, specific_force
+        return {
+            "ins_position_ned_m": self._position.tolist(),
+            "ins_velocity_ned_m_s": self._velocity.tolist(),
+            "ins_fix_age_s": None if self._last_fix is None else time_s - self._last_fix,
+        }
+
+
+def causal_replay(samples, series, origin):
+    """Заполнить кадры оценкой ИНС по измерениям, доступным к их времени."""
+    first = samples[0]
+    ins = LiveINS(first["ned"], first["attitude"], first["velocity"])
+    frames = {row["time"]: row for row in samples}
+    fixes = dict(series["gnss_deg_deg_m"])
+    velocities = dict(series["gnss_velocity_ned_m_s"])
+    for (time_s, gyro), (accel_time, force) in zip(
+        series["gyro_rad_s"], series["accel_m_s2"], strict=True
+    ):
+        if time_s != accel_time:
+            raise ValueError("Отсчёты гироскопа и акселерометра должны быть синхронизированы")
+        geo, velocity = fixes.get(time_s), velocities.get(time_s)
+        if geo is not None and velocity is not None:
+            state = ins.update(time_s, gyro, force, gnss_position=origin.to_ned(*geo),
+                               gnss_velocity=velocity)
+        else:
+            state = ins.update(time_s, gyro, force)
+        row = frames.get(time_s)
+        if row is not None:
+            row.update(state)
+            row["ins_online_error_m"] = float(np.linalg.norm(
+                np.asarray(state["ins_position_ned_m"]) - row["ned"]
+            ))
+    if any("ins_online_error_m" not in row for row in samples):
+        raise ValueError("Кадры и отсчёты ИНС должны быть синхронизированы")
+    return {
+        "ins_online_max_error_m": max(row["ins_online_error_m"] for row in samples),
+        "ins_online_final_error_m": samples[-1]["ins_online_error_m"],
+    }
 
 
 def reconstruct_recording(time, offsets, fix_times, fix_positions):

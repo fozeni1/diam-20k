@@ -118,3 +118,21 @@ def lab_surface(bounds):
     heights = np.sin(north/430)**2 * (6+3*np.cos(east/180)) + 2*np.sin(east/160)**2
     grid = {"north0": n0, "east0": e0, "step": step, "heights": heights.round(3).tolist()}
     return TerrainGrid(**grid), grid
+
+
+def landing_surfaces(bounds, surface, grid, centers, radius_m=10.0):
+    """Make level pads in the shared mesh, preserving the original center elevations."""
+    if surface is None:
+        _, grid = lab_surface(bounds)
+        grid["heights"] = np.zeros_like(grid["heights"]).tolist()
+        surface = TerrainGrid(**grid)
+    heights = surface.heights.copy()
+    pads = []
+    for north, east in centers:
+        u0, v0 = surface._coordinates(north - radius_m, east - radius_m)
+        u1, v1 = surface._coordinates(north + radius_m, east + radius_m)
+        height = float(surface.height(north, east))
+        heights[floor(u0):ceil(u1) + 1, floor(v0):ceil(v1) + 1] = height
+        pads.append({"north_m": north, "east_m": east, "height_m": height, "radius_m": radius_m})
+    grid = {**grid, "heights": heights.tolist()}
+    return TerrainGrid(**grid), grid, pads

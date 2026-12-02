@@ -82,3 +82,29 @@ class GazeboFlightTests(unittest.TestCase):
                  patch("diam20k.gazebo_flight.time.monotonic", side_effect=[0, 1.5, 1.5]):
                 play(parent)
             self.assertEqual([call.args[1] for call in send.call_args_list], [frames[0], frames[-1]])
+
+    def test_playback_can_start_at_landing_and_finishes_at_touchdown(self):
+        frames = [[t, 0, t, 20 - t, 0, 0, 0, 1] for t in (0, 1, 2, 3)]
+        phases = [{"name": "takeoff", "time_s": 0}, {"name": "landing", "time_s": 2},
+                  {"name": "landed", "time_s": 3}]
+        with TemporaryDirectory() as parent:
+            (Path(parent) / "flight.json").write_text(json.dumps({"frames": frames, "phases": phases}))
+            with patch("diam20k.gazebo_flight.shutil.which", return_value="gz"), \
+                 patch("diam20k.gazebo_flight.open_pose_sender", return_value=None), \
+                 patch("diam20k.gazebo_flight.send_pose") as send, \
+                 patch("diam20k.gazebo_flight.time.monotonic", side_effect=[0, 1.5, 1.5]):
+                play(parent, phase="landing")
+        self.assertEqual([call.args[1] for call in send.call_args_list],
+                         [[0, *frames[2][1:]], [1, *frames[3][1:]]])
+
+    def test_vtol_report_accepts_ground_contact_at_start_with_empty_battery(self):
+        with TemporaryDirectory() as parent:
+            folder = Path(parent) / "run"
+            status = prepare(folder, drive_profile=DRIVE_PROFILE, battery_wh=0, full_cycle=True)
+            self.assertIn("разрядилась бортовая батарея", status)
+            data = json.loads((folder / "flight.json").read_text())
+            self.assertEqual(data["phases"], [{"name": "takeoff", "time_s": 0}])
+            self.assertEqual(len(data["frames"]), 1)
+            world = ET.parse(folder / "world.sdf").getroot().find("world")
+            self.assertIsNotNone(world.find("model[@name='vtol_pad_1']"))
+            self.assertIsNotNone(world.find("model[@name='vtol_pad_2']"))
