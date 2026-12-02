@@ -20,6 +20,7 @@ FINISH_PAD_NORTH_M = DEMO_GOAL_NED[0] + PAD_OFFSET_M
 TAKEOFF_S = 8.0
 TRANSITION_S = 10.0
 LANDING_S = 8.0
+TRANSITION_PITCH_RAD = np.deg2rad(6.)
 
 
 @dataclass(frozen=True)
@@ -81,6 +82,7 @@ def vtol_scenario(route, start_ground_m, finish_ground_m, half_height_m):
             return route.loads(time_s - cruise_start, state)
 
         acceleration = np.zeros(3)
+        desired_pitch = desired_pitch_rate = 0.
         if phase == "takeoff":
             acceleration[2] = _vertical_acceleration(time_s, TAKEOFF_S, DEMO_START_NED[2] - start_ned[2])
         elif phase == "landing":
@@ -92,15 +94,26 @@ def vtol_scenario(route, start_ground_m, finish_ground_m, half_height_m):
             u = (time_s - start) / TRANSITION_S
             sign = 1 if phase == "acceleration" else -1
             acceleration[0] = sign * north_speed * 30 * u**2 * (1 - u)**2 / TRANSITION_S
+            # Bump with zero pitch, angular rate and angular acceleration at
+            # both ends. The lift and landing phases keep a level reference.
+            bump = 4 * u * (1 - u)
+            desired_pitch = sign * TRANSITION_PITCH_RAD * bump**3
+            desired_pitch_rate = (
+                sign * TRANSITION_PITCH_RAD * 12 * bump**2 * (1 - 2 * u) / TRANSITION_S
+            )
 
         attitude = rotation(state[6:10])
-        # Rotation error to a level, north-facing body in its current axes.
-        error = .5 * np.array([attitude[1, 2] - attitude[2, 1],
-                              attitude[2, 0] - attitude[0, 2],
-                              attitude[0, 1] - attitude[1, 0]])
+        cosine, sine = np.cos(desired_pitch), np.sin(desired_pitch)
+        desired_attitude = np.array([[cosine, 0, sine], [0, 1, 0], [-sine, 0, cosine]])
+        # Express the north-facing pitch reference in the current body axes.
+        relative = attitude.T @ desired_attitude
+        error = .5 * np.array([relative[2, 1] - relative[1, 2],
+                              relative[0, 2] - relative[2, 0],
+                              relative[1, 0] - relative[0, 1]])
+        desired_omega = desired_pitch_rate * relative[:, 1]
         omega = state[10:13]
         inertia = body.inertia_kg_m2
-        moment = inertia @ (4 * error - 4 * omega) + np.cross(omega, inertia @ omega)
+        moment = inertia @ (4 * error + 4 * (desired_omega - omega)) + np.cross(omega, inertia @ omega)
         # Integrator adds gravity, so the supplied non-gravitational force
         # subtracts it from the desired net acceleration once.
         force_ned = body.mass_kg * (acceleration - (0, 0, GRAVITY_M_S2))

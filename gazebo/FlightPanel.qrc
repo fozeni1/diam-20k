@@ -1,0 +1,5 @@
+<RCC>
+  <qresource prefix="/FlightPanel">
+    <file>FlightPanel.qml</file>
+  </qresource>
+</RCC>

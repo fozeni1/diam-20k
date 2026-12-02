@@ -6,7 +6,7 @@ from dataclasses import replace
 from functools import partial
 from importlib.resources import files
 import json
-from math import acos, cos, isfinite, sin
+from math import acos, asin, atan2, cos, degrees, hypot, isfinite, sin
 from pathlib import Path
 import re
 import shutil
@@ -75,6 +75,35 @@ def pose_row(sample):
     )))
 
 
+def telemetry_row(sample, avionics):
+    attitude = sample["attitude"]
+    velocity = sample["velocity"]
+    onboard = sample.get("avionics", {})
+    fuel = sample.get("fuel_remaining_l")
+    return {
+        "phase": sample.get("phase"),
+        "agl_m": sample["agl_m"],
+        "speed_m_s": hypot(*velocity[:2]),
+        "climb_m_s": -velocity[2],
+        "heading_deg": degrees(atan2(attitude[1][0], attitude[0][0])) % 360,
+        "pitch_deg": degrees(asin(max(-1., min(1., -attitude[2][0])))),
+        "roll_deg": degrees(atan2(attitude[2][1], attitude[2][2])),
+        "wind_m_s": sample["wind_east"],
+        "fuel_remaining_l": fuel[0] if fuel is not None else None,
+        "fuel_used_l": sample.get("fuel_used_l"),
+        "fuel_rate_l_h": sample.get("fuel_rate_l_h"),
+        "landing_reserve_l": sample.get("landing_reserve_l"),
+        "approach_fuel_used_l": sample.get("approach_fuel_used_l"),
+        "battery_wh": onboard.get("battery_remaining_wh"),
+        "battery_initial_wh": avionics.get("battery_initial_wh"),
+        "electric_used_wh": onboard.get("electric_used_wh"),
+        "power_w": avionics.get("electric_power_w"),
+        "ultrasound_m": sample["sensors"].get("ultrasonic_range_m"),
+        "gnss_available": onboard.get("gnss_available"),
+        "ins_error_m": sample.get("ins_online_error_m"),
+    }
+
+
 def prepare(directory, *, terrain=None, map_path=None, drive_profile, body_config=None, wind=True,
             fuel_l=1.0, battery_wh=10.0, processor_w=4.0, gnss_outage=None, full_cycle=False):
     directory = Path(directory).resolve()
@@ -106,7 +135,9 @@ def prepare(directory, *, terrain=None, map_path=None, drive_profile, body_confi
     replay["map_source"] = map_source
     recording = {"terrain": name, "source": source, "status": replay["status"],
                  "map_source": map_source,
-                 "frames": [pose_row(sample) for sample in replay["samples"]]}
+                 "frames": [pose_row(sample) for sample in replay["samples"]],
+                 "telemetry": [telemetry_row(sample, replay["summary"].get("avionics", {}))
+                               for sample in replay["samples"]]}
     if full_cycle:
         recording["phases"] = [
             {"name": frame["phase"], "time_s": frame["time"]}

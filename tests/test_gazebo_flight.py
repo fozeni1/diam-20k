@@ -105,6 +105,20 @@ class GazeboFlightTests(unittest.TestCase):
             data = json.loads((folder / "flight.json").read_text())
             self.assertEqual(data["phases"], [{"name": "takeoff", "time_s": 0}])
             self.assertEqual(len(data["frames"]), 1)
+            self.assertEqual(data["telemetry"][0]["landing_reserve_l"], .05)
+            self.assertEqual(data["telemetry"][0]["fuel_remaining_l"], 1.)
+            self.assertEqual(data["telemetry"][0]["battery_wh"], 0.)
             world = ET.parse(folder / "world.sdf").getroot().find("world")
             self.assertIsNotNone(world.find("model[@name='vtol_pad_1']"))
             self.assertIsNotNone(world.find("model[@name='vtol_pad_2']"))
+
+    def test_vtol_protects_landing_reserve_before_approach(self):
+        fuel = .00001
+        with TemporaryDirectory() as parent:
+            folder = Path(parent) / "run"
+            status = prepare(folder, drive_profile=DRIVE_PROFILE, fuel_l=fuel, full_cycle=True)
+            self.assertIn("достигнут посадочный резерв", status)
+            row = json.loads((folder / "flight.json").read_text())["telemetry"][-1]
+            self.assertAlmostEqual(row["landing_reserve_l"], fuel * .05)
+            self.assertGreaterEqual(row["fuel_remaining_l"], row["landing_reserve_l"])
+            self.assertIsNone(row["approach_fuel_used_l"])

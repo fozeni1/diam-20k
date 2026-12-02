@@ -34,6 +34,12 @@ class VTOLScenarioTests(unittest.TestCase):
         np.testing.assert_allclose(states[0, :3], cycle.start_ned)
         np.testing.assert_allclose(states[-1, :3], cycle.goal_ned, atol=1e-5, rtol=0.)
         np.testing.assert_allclose(rotation(states[-1, 6:10]), np.eye(3), atol=1e-6)
+        pitch_deg = np.array([np.rad2deg(np.arcsin(np.clip(-rotation(q)[2, 0], -1, 1)))
+                              for q in states[:, 6:10]])
+        self.assertAlmostEqual(pitch_deg[np.argmin(abs(times - 4.))], 0.)
+        self.assertGreater(pitch_deg[np.argmin(abs(times - 13.))], 5.)
+        self.assertLess(pitch_deg[np.argmin(abs(times - 223.))], -5.)
+        self.assertLess(float(np.max(abs(np.diff(pitch_deg)))), .5)
 
     def test_rejects_pad_above_cruise_height(self):
         route = route_scenario(DEMO_MAP, TEST_BODY, lambda time: (0, 0, 0))

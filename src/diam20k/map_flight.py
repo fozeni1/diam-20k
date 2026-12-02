@@ -106,6 +106,8 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
     if initial_fuel_l is not None and (not np.isfinite(initial_fuel_l) or initial_fuel_l < 0):
         raise ValueError("Начальный объём топлива должен быть конечным и неотрицательным")
     meter = None if drive_profile is None else DriveMeter(load_drive_profile(drive_profile))
+    landing_reserve_l = .05 * initial_fuel_l if full_cycle and meter is not None and initial_fuel_l is not None else None
+    approach_start_fuel_l = None
     avionics_power = None
     if initial_battery_wh is not None:
         auxiliary_power = meter.profile.auxiliary_w if meter is not None else 0.0
@@ -253,12 +255,17 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
                 stopped_at = time_s
                 status = "Полёт прерван: привод не обеспечивает потребную мощность"
                 break
-            charge = meter.accept(time_s, mechanics["external_power_w"], initial_fuel_l)
+            reserve_locked = landing_reserve_l is not None and time_s <= cycle.cruise_end_s
+            available_fuel = initial_fuel_l - landing_reserve_l if reserve_locked else initial_fuel_l
+            charge = meter.accept(time_s, mechanics["external_power_w"], available_fuel)
             if charge is None:
                 stopped_at = time_s
-                status = "Полёт прерван: топлива недостаточно для следующего шага"
+                status = ("Полёт прерван: достигнут посадочный резерв топлива" if reserve_locked and landing_reserve_l > 0
+                          else "Полёт прерван: топлива недостаточно для следующего шага")
                 break
             mechanics.update(charge)
+            if cycle is not None and time_s >= cycle.cruise_end_s and approach_start_fuel_l is None:
+                approach_start_fuel_l = charge["fuel_used_l"]
         elif meter is not None:
             mechanics.update(shaft_demand_w=0., fuel_rate_l_h=0., fuel_used_l=float(meter.used_l))
         previous_rotation = attitude
@@ -296,6 +303,10 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
             frame["avionics"] = computer.readout(time_s)
         if phase is not None:
             frame["phase"] = phase
+        if landing_reserve_l is not None:
+            frame["landing_reserve_l"] = landing_reserve_l
+            frame["approach_fuel_used_l"] = (None if approach_start_fuel_l is None else
+                                             max(0., mechanics["fuel_used_l"] - approach_start_fuel_l))
         if tick % frame_stride == 0:
             samples.append(frame)
     else:
@@ -347,6 +358,9 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
             summary["drive"]["auxiliary_wh"] = meter.profile.auxiliary_w * summary["duration_s"] / 3600
         summary["drive"]["rejected_demand_w"] = rejected_demand_w
         summary["fuel_used_l"] = samples[-1]["fuel_used_l"]
+        if landing_reserve_l is not None:
+            summary["landing_fuel"] = {"reserve_l": landing_reserve_l,
+                                       "approach_used_l": samples[-1]["approach_fuel_used_l"]}
     estimate = None
     if drive_profile is None and fuel_log is None and engine_log is None and (name == "route" or fuel_rate_l_h is not None):
         # Пример O.S. GF40: 300 мл на 10–15 минут обычного полёта.
