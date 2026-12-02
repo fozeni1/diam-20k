@@ -8,7 +8,7 @@ import numpy as np
 from numpy.testing import assert_allclose, assert_array_equal
 
 from diam20k.scenarios import (GRAVITY_M_S2, SCENARIOS, TEST_BODY, TEST_ROTORS_BODY_M, Scenario,
-                               climb, deviation, free_fall, hover, hover_thrusts, level_state, main,
+                               climb, cruise, deviation, free_fall, hover, hover_thrusts, level_state, main,
                                rotor_loads, run, wind)
 
 WEIGHT_N = TEST_BODY.mass_kg * GRAVITY_M_S2
@@ -102,6 +102,23 @@ class ScenarioTests(unittest.TestCase):
         time_s, states = run(calm)
         assert_allclose(states, np.tile(level_state(50), (len(time_s), 1)), atol=1e-9)
 
+    def test_cruise_reaches_speed_where_thrust_equals_drag(self):
+        scenario = cruise()
+        time_s, states = run(scenario)
+        self.assertLess(deviation(scenario, time_s, states), 1e-8)
+        top_speed = np.sqrt(4.0 / (0.5 * 1.225 * 0.2))
+        self.assertGreater(np.diff(states[:, 3]).min(), 0)
+        self.assertAlmostEqual(states[-1, 3], top_speed, places=3)
+        force, moment = scenario.loads(0.0, scenario.initial_state)
+        assert_allclose(force, [4, 0, -WEIGHT_N], atol=1e-12)
+        assert_allclose(moment, 0, atol=1e-12)
+        # Двигатель толкает на север; высота и боковое смещение не меняются.
+        self.assertGreater(states[-1, 0], 100)
+        assert_allclose(states[:, 1:3], [[0, -50]] * len(time_s), atol=1e-9)
+        for make in (lambda: cruise(thrust_n=0), lambda: cruise(drag_area_m2=(0, 0.4, 0.6))):
+            with self.assertRaises(ValueError):
+                make()
+
     def test_runs_repeat_on_uniform_grid(self):
         scenario = free_fall(duration_s=1, dt_s=0.3)
         time_s, states = run(scenario)
@@ -113,7 +130,7 @@ class ScenarioTests(unittest.TestCase):
         assert_array_equal(repeat_states, states)
 
     def test_listed_scenarios_have_exact_solutions(self):
-        self.assertEqual(list(SCENARIOS), ["free-fall", "hover", "climb", "wind"])
+        self.assertEqual(list(SCENARIOS), ["free-fall", "hover", "climb", "wind", "cruise"])
         for name, make in SCENARIOS.items():
             scenario = make()
             self.assertEqual(scenario.name, name)
