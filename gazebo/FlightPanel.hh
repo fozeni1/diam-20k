@@ -3,6 +3,7 @@
 #include <QElapsedTimer>
 #include <QJsonArray>
 #include <QTimer>
+#include <QVector3D>
 #include <QVariantMap>
 #include <gz/gui/Plugin.hh>
 #include <gz/msgs/cameratrack.pb.h>
@@ -54,6 +55,9 @@ private:
   QString error;
   QJsonArray frames;
   QJsonArray measurements;
+  // Pusher propeller: a separate model turned about the body x axis.
+  QJsonArray propellerAngles;
+  QVector3D propellerOffset;
   QVariantMap telemetry;
   gz::transport::Node node;
   gz::transport::Node::Publisher trackPublisher;
