@@ -20,6 +20,7 @@ from .scenarios import GRAVITY_M_S2, SCENARIOS, TEST_BODY, Scenario, flight_stat
 from .relief import checked_surface, landing_surfaces, terrain_layer, utah_surface, lab_surface
 from .geography import MapOrigin
 from .obstacle_map import DEMO_GOAL_NED, DEMO_MAP, DEMO_START_NED
+from .vtol import TRANSITION_S
 from .vtol import FINISH_PAD_NORTH_M, START_PAD_NORTH_M, TAKEOFF_S, vtol_scenario
 
 DEMO_ORIGIN = MapOrigin(37.45, -110.61, 1300.0)
@@ -27,7 +28,7 @@ DEMO_ORIGIN = MapOrigin(37.45, -110.61, 1300.0)
 # Периоды в тактах по 5 мс для режима записи приборных каналов.
 SENSOR_STRIDES = {"gyro_rad_s": 1, "accel_m_s2": 1, "mag_ut": 4, "baro_pa": 8,
                   "range_down_m": 4, "dynamic_pressure_pa": 4, "gnss_deg_deg_m": 40, "gnss_velocity_ned_m_s": 40,
-                  "ultrasonic_range_m": 4}
+                  "ultrasonic_range_m": 4, "air_temperature_c": 8}
 
 
 def crosswind(time_s: float) -> float:
@@ -56,11 +57,15 @@ def flight_summary(samples, world, blockers):
     }
 
 
-def route_scenario(world, body, wind_at):
+def route_scenario(world, body, wind_at, maneuvers=(), start_s=0.):
     dt = 0.05
     speed = 20.0
     course = plan_course(world, DEMO_START_NED, DEMO_GOAL_NED)
     duration = (DEMO_GOAL_NED[0] - DEMO_START_NED[0]) / speed
+    earliest = start_s
+    for change in maneuvers:
+        change.validate(earliest, start_s + duration)
+        earliest = change.end_s
     state = np.zeros(13)
     state[:3] = DEMO_START_NED
     state[3] = speed
@@ -69,6 +74,12 @@ def route_scenario(world, body, wind_at):
     def loads(time_s, current):
         north = current[0]
         _, velocity, acceleration = course.motion(north, speed)
+        for change in maneuvers:
+            if change.start_s + 1e-9 < start_s + time_s < change.end_s - 1e-9:
+                rate, second = change.derivatives(start_s + time_s)
+                velocity[0] += change.east_m * rate
+                acceleration[0] += change.east_m * second
+                acceleration[1] -= change.up_m * second
         attitude = rotation(current[6:10])
         ground_velocity = attitude @ current[3:6]
         wind_speed = wind_at(time_s)[1]
@@ -97,7 +108,8 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
                   world=None, body=TEST_BODY, fuel_log=None, engine_log=None, field_ned_ut=None,
                   instrument_rates=False, hull_m=None, inertial_check=False, fuel_rate_l_h=None, battery_log=None,
                   surface="flat", gnss_outage=None, initial_fuel_l=None, drive_profile=None,
-                  terrain_grid=None, initial_battery_wh=None, processor_power_w=4.0, full_cycle=False):
+                  terrain_grid=None, initial_battery_wh=None, processor_power_w=4.0, full_cycle=False,
+                  maneuvers=(), interactive=False):
     if full_cycle and name != "route":
         raise ValueError("Полный цикл взлёта и посадки доступен для маршрута")
     if drive_profile is not None and (name != "route" or
@@ -168,7 +180,8 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
         return route_wind(time_s - cycle.cruise_start_s) if cycle.phase(time_s) == "cruise" else (0., 0., 0.)
 
     if name == "route":
-        scenario = route_scenario(world, body, route_wind)
+        scenario = route_scenario(world, body, route_wind, maneuvers,
+                                  TAKEOFF_S + TRANSITION_S if full_cycle else 0.)
         if full_cycle:
             scenario, cycle = vtol_scenario(scenario, pads[0]["height_m"], pads[1]["height_m"], half[2])
     elif name == "free-fall":
@@ -197,10 +210,13 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
     extents = np.zeros(3)
     frame_stride = 1
     instrument_rates = instrument_rates or inertial_check
-    if instrument_rates:
+    if instrument_rates and not interactive:
         # У всех сценариев карты длительность кратна 5 мс.
         frame_stride = round(scenario.dt_s * 200)
         scenario = replace(scenario, dt_s=0.005)
+    # В интерактивном режиме один такт соответствует кадру Gazebo.
+    sensor_strides = {name: max(1, round(stride * .005 / scenario.dt_s))
+                      for name, stride in SENSOR_STRIDES.items()}
     processor_stride = max(1, round(0.05 / scenario.dt_s))
     computer = (FlightComputer(avionics_power, 1 / (processor_stride * scenario.dt_s))
                 if avionics_power is not None else None)
@@ -275,13 +291,13 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
         # Эталон для разбора берём до пропуска GNSS. В журнал прибора пропуск попадёт как null.
         geo, velocity = sensors["gnss_deg_deg_m"], sensors["gnss_velocity_ned_m_s"]
         sensors["range_down_m"] = downward_range(world, state[:3], attitude, ground)
-        if full_cycle and tick % SENSOR_STRIDES["ultrasonic_range_m"] == 0:
+        if full_cycle and tick % sensor_strides["ultrasonic_range_m"] == 0:
             sensors["ultrasonic_range_m"] = ultrasonic_range(
                 world, state[:3], attitude, ground, mounting_down_m=max(0., half[2] - .10),
             )
         if instrument_rates:
             outage = gnss_outage is not None and gnss_outage[0] <= time_s < gnss_outage[1]
-            for channel, stride in SENSOR_STRIDES.items():
+            for channel, stride in sensor_strides.items():
                 if channel == "ultrasonic_range_m" and not full_cycle:
                     continue
                 if tick % stride == 0:
@@ -382,6 +398,7 @@ def simulate_demo(origin: MapOrigin = DEMO_ORIGIN, *, wind=True, name="route",
         "fuel_estimate": estimate, "inventory": inventory,
         "relief": terrain_layer(origin, world.bounds) if surface in ("flat", "utah") else None,
         "surface": surface, "terrain_grid": mesh, "gnss_outage": gnss_outage,
+        "maneuvers": [asdict(item) for item in maneuvers],
         "passes": obstacle_passes(pass_samples, world, blockers),
         "scenario": scenario.title, "mass_kg": body.mass_kg,
         "hull_m": None if hull_m is None else list(hull_m),

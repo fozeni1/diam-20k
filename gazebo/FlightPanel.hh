@@ -2,7 +2,10 @@
 
 #include <QElapsedTimer>
 #include <QJsonArray>
+#include <QJsonObject>
+#include <QFutureWatcher>
 #include <QTimer>
+#include <QProcess>
 #include <QVector3D>
 #include <QVariantMap>
 #include <gz/gui/Plugin.hh>
@@ -12,6 +15,9 @@
 class FlightPanel : public gz::gui::Plugin
 {
   Q_OBJECT
+  Q_PROPERTY(bool busy READ Busy NOTIFY changed)
+  Q_PROPERTY(QString taskInfo READ TaskInfo NOTIFY changed)
+  Q_PROPERTY(int revision READ Revision NOTIFY recordingChanged)
   Q_PROPERTY(bool ready READ Ready NOTIFY changed)
   Q_PROPERTY(bool playing READ Playing NOTIFY changed)
   Q_PROPERTY(double time READ Time NOTIFY changed)
@@ -30,6 +36,11 @@ public:
   Q_INVOKABLE void setMode(const QString &mode);
   Q_INVOKABLE void follow();
 
+  Q_INVOKABLE void changeTask(double up, double east, double durationSeconds);
+  Q_INVOKABLE QVariantList series(const QString &key, int axis) const;
+  bool Busy() const { return updating; }
+  int Revision() const { return revision; }
+  QString TaskInfo() const { return taskInfo; }
   bool Ready() const { return !frames.isEmpty(); }
   bool Playing() const { return timer.isActive(); }
   double Time() const { return seconds; }
@@ -41,9 +52,20 @@ public:
 
 signals:
   void changed();
+  void recordingChanged();
 
 private:
+  bool installRecording(const QString &folder, const QJsonObject &data);
+  QFutureWatcher<QJsonObject> reader;
+  QString pendingFolder;
   void render(double time);
+  QProcess worker;
+  QString currentFolder, taskInfo;
+  int revision = 0;
+  bool updating = false;
+  double switchTime = 0;
+  double cruiseEnd = 0;
+  double lastManeuverEnd = 0;
   QTimer timer;
   QElapsedTimer clock;
   double startTime = 0;
@@ -53,7 +75,8 @@ private:
   QString mode = "wind";
   QString status;
   QString error;
-  QJsonArray frames;
+  QJsonArray frames, originalFrames, maneuvers;
+  QString visibleTrack;
   QJsonArray measurements;
   // Pusher propeller: a separate model turned about the body x axis.
   QJsonArray propellerAngles;

@@ -10,16 +10,18 @@ from .dynamics import air_data, rotation
 
 def readings(state, force_body_n, body, origin, wind_ned, field_ned_ut=None):
     attitude = rotation(state[6:10])
-    # Изотермическая атмосфера с заданным давлением на уровне карты.
-    temperature_k = 288.15
+    # В локальном нуле карты принято 15 °C. В NED ось D направлена вниз.
+    lapse = 0.0065
+    temperature_k = 288.15 + lapse * state[2]
     gas_constant = 287.05
-    pressure_pa = 101325.0 * np.exp(9.80665 * state[2] / (gas_constant * temperature_k))
+    pressure_pa = 101325.0 * (temperature_k / 288.15) ** (9.80665 / (gas_constant * lapse))
     density = pressure_pa / (gas_constant * temperature_k)
     air = air_data(state, wind_ned, density)
     return {
         "gyro_rad_s": state[10:13].tolist(),
         "accel_m_s2": (np.asarray(force_body_n) / body.mass_kg).tolist(),
         "mag_ut": None if field_ned_ut is None else (attitude.T @ field_ned_ut).tolist(),
+        "air_temperature_c": float(temperature_k - 273.15),
         "baro_pa": float(pressure_pa),
         "dynamic_pressure_pa": air["dynamic_pressure_pa"],
         "gnss_deg_deg_m": origin.to_geodetic(state[:3]),

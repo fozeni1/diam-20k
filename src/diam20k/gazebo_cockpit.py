@@ -1,6 +1,7 @@
 """Открыть Gazebo с панелью управления и показателями ДИАМ-20К."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
@@ -12,7 +13,8 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 from xml.etree import ElementTree as ET
 
-from .gazebo_flight import prepare
+from .flight_control import calculate
+from .gazebo_world import add_reference_track
 
 
 def gui_config(world_path, replay_dir):
@@ -24,11 +26,24 @@ def gui_config(world_path, replay_dir):
                              material_accent="Teal"))
     plugins = ET.parse(world_path).getroot().findall("world/gui/plugin")
     supported = {"MinimalScene", "GzSceneManager", "InteractiveViewControl", "CameraTracking"}
+    for plugin in plugins:
+        if plugin.get("filename") in supported - {"MinimalScene"}:
+            settings = ET.SubElement(plugin, "gz-gui")
+            # Служебные плагины оставляют место для приборов.
+            for key, kind, value in (("state", "string", "floating"), ("width", "double", "5"),
+                                     ("height", "double", "5"), ("resizable", "bool", "false"),
+                                     ("showTitleBar", "bool", "false")):
+                ET.SubElement(settings, "property", key=key, type=kind).text = value
     panel = ET.Element("plugin", filename="FlightPanel", name="FlightPanel")
     dock = ET.SubElement(panel, "gz-gui")
     ET.SubElement(dock, "title").text = "Показатели аппарата"
-    ET.SubElement(dock, "property", key="state", type="string").text = "docked"
+    ET.SubElement(dock, "property", key="state", type="string").text = "floating"
     ET.SubElement(dock, "property", key="width", type="double").text = "355"
+    ET.SubElement(dock, "property", type="double", key="z").text = "2"
+    ET.SubElement(dock, "property", type="bool", key="showTitleBar").text = "false"
+    anchors = ET.SubElement(dock, "anchors", target="3D View")
+    for edge in ("right", "top", "bottom"):
+        ET.SubElement(anchors, "line", own=edge, target=edge)
     ET.SubElement(panel, "replay_dir").text = str(replay_dir)
     # Gazebo GUI configuration is an XML fragment with sibling window and plugin elements.
     return "\n".join(ET.tostring(item, encoding="unicode") for item in
@@ -47,17 +62,32 @@ def stop_process(process):
             process.wait()
 
 
+def cockpit_world(directory, temp):
+    """Добавить в сцену обе исходные траектории, не изменяя записи полёта."""
+    source = directory / "wind"
+    tree = ET.parse(source / "world.sdf")
+    for uri in tree.findall(".//mesh/uri"):
+        uri.text = str((source / uri.text).resolve())
+    for mode in ("wind", "calm"):
+        recording = json.loads((directory / mode / "flight.json").read_text())
+        add_reference_track(tree.find("world"), temp, mode, recording["frames"])
+    target = temp / "world.sdf"
+    tree.write(target, encoding="utf-8", xml_declaration=True)
+    return target
+
+
 def launch(directory, build_dir):
     gz = shutil.which("gz")
     if gz is None:
-        raise RuntimeError("Установите Gazebo Sim Jetty, чтобы команда gz была доступна")
+        raise RuntimeError("Установите Gazebo Sim Harmonic или Jetty, чтобы команда gz была доступна")
     # Keep a concurrently running Gazebo window independent.
-    env = dict(os.environ, GZ_PARTITION=f"diam20k-cockpit-{uuid4().hex}")
+    env = dict(os.environ, DIAM_PYTHON=sys.executable, DIAM_PROJECT=str(Path.cwd()),
+               GZ_PARTITION=f"diam20k-cockpit-{uuid4().hex}")
     env["GZ_GUI_PLUGIN_PATH"] = os.pathsep.join(
         filter(None, (str(build_dir), env.get("GZ_GUI_PLUGIN_PATH")))
     )
-    world_path = directory / "wind" / "world.sdf"
     with TemporaryDirectory(prefix="diam20k-cockpit-") as temp:
+        world_path = cockpit_world(directory, Path(temp))
         config = Path(temp) / "gui.config"
         config.write_text(gui_config(world_path, directory), encoding="utf-8")
         server = subprocess.Popen([gz, "sim", "-r", "-s", world_path.name],
@@ -77,6 +107,8 @@ def launch(directory, build_dir):
                 raise RuntimeError("Gazebo не запустил сцену. Проверьте сообщения сервера выше")
             args = [gz, "sim", "-g", "--gui-config", str(config)]
             if sys.platform == "darwin":
+                # На macOS отдельный поток Qt Quick падает при обновлении элементов панели.
+                env["QSG_RENDER_LOOP"] = "basic"
                 args.extend(("--render-engine-gui-api-backend", "opengl"))
             gui = subprocess.Popen(args, cwd=world_path.parent, env=env, start_new_session=True)
             try:
@@ -95,14 +127,14 @@ def main(argv=None):
     project = Path.cwd()
     source = project / "gazebo"
     build_dir = project / "build" / "gazebo-cockpit"
-    directory = args.directory.resolve()
+    directory = args.directory.resolve() / "continuous-v1"
     try:
         if not (source / "CMakeLists.txt").is_file():
             raise ValueError("Запустите команду из корня проекта")
         if not shutil.which("cmake"):
             raise RuntimeError("Для сборки панели нужен CMake")
         if not shutil.which("gz"):
-            raise RuntimeError("Для запуска панели нужен Gazebo Sim Jetty")
+            raise RuntimeError("Для запуска панели нужен Gazebo Sim Harmonic или Jetty")
         print("Подготовка панели Gazebo…", flush=True)
         for command in (["cmake", "-S", str(source), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release"],
                         ["cmake", "--build", str(build_dir), "--parallel", "4"]):
@@ -114,8 +146,7 @@ def main(argv=None):
             recording = directory / option
             if not (recording / "flight.json").is_file():
                 print(f"Расчёт записи {option}…", flush=True)
-                prepare(recording, drive_profile=project / "configs" / "lab-drive.json",
-                        full_cycle=True, wind=option == "wind", gnss_outage=(60, 80))
+                calculate(recording, wind=option == "wind")
         launch(directory, build_dir)
     except KeyboardInterrupt:
         return

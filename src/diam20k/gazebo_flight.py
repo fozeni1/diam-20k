@@ -100,6 +100,8 @@ def telemetry_row(sample, avionics):
         "phase": sample.get("phase"),
         "engine_running": engine_running(sample),
         "agl_m": sample["agl_m"],
+        "air_temperature_c": sample["sensors"].get("air_temperature_c"),
+        "sensors": sample["sensors"],
         "speed_m_s": hypot(*velocity[:2]),
         "climb_m_s": -velocity[2],
         "heading_deg": degrees(atan2(attitude[1][0], attitude[0][0])) % 360,
@@ -122,7 +124,8 @@ def telemetry_row(sample, avionics):
 
 
 def prepare(directory, *, terrain=None, map_path=None, drive_profile, body_config=None, wind=True,
-            fuel_l=1.0, battery_wh=10.0, processor_w=4.0, gnss_outage=None, full_cycle=False):
+            fuel_l=1.0, battery_wh=10.0, processor_w=4.0, gnss_outage=None, full_cycle=False, maneuvers=(),
+            export_html=True, interactive=False):
     directory = Path(directory).resolve()
     if directory.exists():
         raise FileExistsError(f"Каталог уже существует: {directory}. Выберите новый --output-dir")
@@ -145,12 +148,12 @@ def prepare(directory, *, terrain=None, map_path=None, drive_profile, body_confi
         drive_profile=drive_profile, wind=wind, initial_fuel_l=fuel_l, hull_m=(2, 4, 1),
         field_ned_ut=(20, 0, 40), instrument_rates=True, gnss_outage=gnss_outage,
         initial_battery_wh=battery_wh, processor_power_w=processor_w,
-        full_cycle=full_cycle,
+        full_cycle=full_cycle, maneuvers=maneuvers, interactive=interactive,
     )
     replay["terrain_name"] = name
     replay["map_lines"] = map_lines
     replay["map_source"] = map_source
-    recording = {"terrain": name, "source": source, "status": replay["status"],
+    recording = {"maneuvers": replay["maneuvers"], "wind": wind, "terrain": name, "source": source, "status": replay["status"],
                  "map_source": map_source,
                  "frames": [pose_row(sample) for sample in replay["samples"]],
                  "propeller": {"offset_m": list(propeller_offset(replay)),
@@ -168,7 +171,8 @@ def prepare(directory, *, terrain=None, map_path=None, drive_profile, body_confi
         run = Path(temp) / "run"
         run.mkdir()
         write_world(run, replay, origin, recording["frames"][0])
-        write_replay(run / "flight.html", replay)
+        if export_html:
+            write_replay(run / "flight.html", replay)
         (run / "flight.json").write_text(
             json.dumps(recording, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n",
             encoding="utf-8",

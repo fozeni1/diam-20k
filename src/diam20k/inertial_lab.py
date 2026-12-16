@@ -5,11 +5,11 @@ import numpy as np
 from .scenarios import GRAVITY_M_S2
 
 
-def bmi088_samples(gyro, accel, rng):
-    """Модель белого шума и 16-битного преобразования при 200 отсчётах/с."""
+def bmi088_samples(gyro, accel, rng, sample_rate_hz=200.):
+    """Модель белого шума и 16-битного преобразования в полосе до частоты Найквиста."""
     def digitize(values, density, limit):
-        # Односторонняя эквивалентная полоса идеального фильтра при 200 Гц.
-        noisy = values + rng.normal(0, density * np.sqrt(100), values.shape)
+        # Односторонняя эквивалентная полоса идеального фильтра до половины частоты отсчётов.
+        noisy = values + rng.normal(0, density * np.sqrt(sample_rate_hz / 2), values.shape)
         step = limit / 32768
         return np.clip(np.rint(noisy / step), -32768, 32767) * step
 
@@ -148,7 +148,8 @@ def audit_replay(samples, series, origin):
         return np.array([v for _, v in series[channel]])
 
     t = np.array([t for t, _ in series["gyro_rad_s"]])
-    gyro, accel = bmi088_samples(values("gyro_rad_s"), values("accel_m_s2"), np.random.default_rng(42))
+    rate = 1 / (t[1] - t[0]) if len(t) > 1 else 200.
+    gyro, accel = bmi088_samples(values("gyro_rad_s"), values("accel_m_s2"), np.random.default_rng(42), rate)
     first = samples[0]
     offsets = displacement(t, gyro, accel, np.array(first["attitude"]), np.array(first["velocity"]))
     for name, measured in (("gyro_rad_s", gyro), ("accel_m_s2", accel)):

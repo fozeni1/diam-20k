@@ -199,6 +199,33 @@ def _map_layers(world, directory, replay):
         _geometry(layer, kind, "mesh", {"uri": filename}, color)
 
 
+def add_reference_track(world, directory, mode, frames):
+    """Пунктир по исходным кадрам ENU. В расчёт препятствий он не входит."""
+    vertices, faces = [], []
+    # При 20 Гц и 20 м/с получаем штрихи по 4 м через 4 м.
+    for a, b in zip(frames[::8], frames[4::8]):
+        if b[2] - a[2] < .1:
+            continue
+        first = len(vertices) + 1
+        for row in (a, b):
+            x, y, z = row[1:4]
+            for dx, dz in ((-.12, -.12), (-.12, .12), (.12, .12), (.12, -.12)):
+                vertices.append((x + dx, y, z + dz))
+        for i in range(4):
+            j = (i + 1) % 4
+            faces.extend(((first+i, first+j, first+4+i), (first+j, first+4+j, first+4+i)))
+        faces.extend(((first, first+2, first+1), (first, first+3, first+2),
+                      (first+4, first+5, first+6), (first+4, first+6, first+7)))
+    name = "diam20k_reference_" + mode
+    filename = name + ".obj"
+    _write_mesh(directory / filename, name, vertices, faces)
+    link = _model(world, name, (0, 0, -1000, 0, 0, 0), static=False)
+    _element(link, "gravity", "false")
+    _geometry(link, "course", "mesh", {"uri": filename}, "1 0.72 0.06 1")
+    _element(link.find("visual"), "cast_shadows", "false")
+    _element(link.find("visual/material"), "emissive", "0.9 0.51 0.02 1")
+
+
 def _aircraft(world, replay):
     # Keep the model on the dynamic pose stream. No gravity or collisions
     # alter the pose sent by Python between updates.
@@ -304,6 +331,8 @@ def write_world(directory, replay, origin, first_frame=None):
         _element(geographic, tag, value)
     scene = ET.SubElement(world, "scene")
     _element(scene, "grid", "false")
+    _element(scene, "ambient", "0.68 0.72 0.76 1")
+    _element(scene, "background", "0.62 0.79 0.92 1")
     light = ET.SubElement(world, "light", type="directional", name="sun")
     _element(light, "direction", "-0.4 -0.5 -0.8")
     _element(light, "diffuse", "0.82 0.82 0.82 1")
@@ -318,13 +347,18 @@ def write_world(directory, replay, origin, first_frame=None):
         pose = ((e0 + e1) / 2, (n0 + n1) / 2, -(d0 + d1) / 2, 0, 0, 0)
         link = _model(world, f"training_obstacle_{i:02}", pose)
         _geometry(link, "box", "box", {"size": _numbers((e1 - e0, n1 - n0, d1 - d0))},
-                  "0.78 0.44 0.24 1", collision=True)
+                  "0.68 0.35 0.18 1", collision=True)
+        _geometry(link, "roof_band", "box", {"size": _numbers((e1-e0+.02, n1-n0+.02, 1.2))},
+                  "1 0.76 0.28 1", pose=(0, 0, (d1-d0)/2-.61, 0, 0, 0))
 
     for i, pad in enumerate(replay.get("pads", []), 1):
-        link = _model(world, f"vtol_pad_{i}", (pad["east_m"], pad["north_m"], pad["height_m"] - .02, 0, 0, 0))
+        link = _model(world, f"vtol_pad_{i}", (pad["east_m"], pad["north_m"], pad["height_m"] - .005, 0, 0, 0))
         _geometry(link, "pad", "cylinder", {"radius": str(pad["radius_m"]), "length": "0.04"},
                   "0.80 0.85 0.82 1")
-        _geometry(link, "center", "cylinder", {"radius": "1.5", "length": "0.05"}, "0.15 0.43 0.39 1")
+        _geometry(link, "center", "cylinder", {"radius": "1.5", "length": "0.08"}, "0.15 0.43 0.39 1")
+        for mark, x, size in (("left", -.55, ".18 1.7 .02"), ("right", .55, ".18 1.7 .02"),
+                              ("cross", 0, "1.1 .18 .02")):
+            _geometry(link, mark, "box", {"size": size}, "1 1 1 1", pose=(x, 0, .05, 0, 0, 0))
 
     _aircraft(world, replay)
     if first_frame is not None:

@@ -8,13 +8,51 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QQuaternion>
+#include <QtConcurrent/QtConcurrentRun>
 #include <gz/msgs/boolean.pb.h>
 #include <gz/msgs/pose.pb.h>
 #include <gz/plugin/Register.hh>
 
+static QJsonObject readRecording(const QString &folder)
+{
+  QFile file(QDir(folder).filePath("flight.json"));
+  if (!file.open(QIODevice::ReadOnly))
+    return {};
+  return QJsonDocument::fromJson(file.readAll()).object();
+}
+
 FlightPanel::FlightPanel()
     : trackPublisher(node.Advertise<gz::msgs::CameraTrack>("/gui/track"))
 {
+  connect(&worker, &QProcess::errorOccurred, this, [this](QProcess::ProcessError cause) {
+    if (cause == QProcess::FailedToStart) {
+      updating = false;
+      taskInfo = worker.errorString();
+      emit changed();
+    }
+  });
+  connect(&worker, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+          this, [this](int code, QProcess::ExitStatus exitStatus) {
+    if (code != 0 || exitStatus != QProcess::NormalExit) {
+      updating = false;
+      taskInfo = QStringLiteral("Задание отклонено. ") + QString::fromUtf8(worker.readAllStandardError()).trimmed().right(280);
+      emit changed();
+      return;
+    }
+    pendingFolder = QString::fromUtf8(worker.readAllStandardOutput()).trimmed();
+    reader.setFuture(QtConcurrent::run(readRecording, pendingFolder));
+  });
+  connect(&reader, &QFutureWatcher<QJsonObject>::finished, this, [this] {
+    updating = false;
+    const double now = Playing() ? startTime + clock.elapsed() / 1000.0 : seconds;
+    if (now > switchTime) {
+      taskInfo = QStringLiteral("Расчёт опоздал. Полёт продолжается по прежнему заданию.");
+    } else if (installRecording(pendingFolder, reader.result())) {
+      render(now);
+      return;
+    }
+    emit changed();
+  });
   timer.setTimerType(Qt::PreciseTimer);
   timer.setInterval(33);
   connect(&timer, &QTimer::timeout, this, [this] {
@@ -36,26 +74,47 @@ void FlightPanel::LoadConfig(const tinyxml2::XMLElement *element)
   }
   replayDir = QString::fromUtf8(dir->GetText());
   setMode("wind");
+  QTimer::singleShot(2400, this, &FlightPanel::follow);
 }
 
 void FlightPanel::setMode(const QString &choice)
 {
-  if (choice != "wind" && choice != "calm")
+  if (updating || (choice != "wind" && choice != "calm"))
     return;
   timer.stop();
-  QFile file(QDir(replayDir).filePath(choice + "/flight.json"));
-  QJsonObject data;
-  if (file.open(QIODevice::ReadOnly))
-    data = QJsonDocument::fromJson(file.readAll()).object();
+  const auto folder = QDir(replayDir).filePath(choice);
+  if (installRecording(folder, readRecording(folder))) {
+    mode = choice;
+    restart();
+  }
+}
+
+bool FlightPanel::installRecording(const QString &folder, const QJsonObject &data)
+{
   const auto recorded = data.value("frames").toArray();
   const auto values = data.value("telemetry").toArray();
-  if (recorded.isEmpty() || values.size() != recorded.size())
+  if (recorded.isEmpty() || values.size() != recorded.size() ||
+      (!data.value("maneuvers").toArray().isEmpty() && recorded.size() != originalFrames.size()))
   {
-    error = QStringLiteral("Не удалось загрузить запись и телеметрию: ") + file.fileName();
+    error = QStringLiteral("Не удалось загрузить запись и телеметрию: ") + folder;
     emit changed();
-    return;
+    return false;
   }
-  mode = choice;
+  currentFolder = folder;
+  cruiseEnd = lastManeuverEnd = 0;
+  for (const auto &phase : data.value("phases").toArray()) {
+    if (phase.toObject()["name"].toString() == "approach")
+      cruiseEnd = phase.toObject()["time_s"].toDouble();
+  }
+  taskInfo.clear();
+  maneuvers = data.value("maneuvers").toArray();
+  if (maneuvers.isEmpty()) {
+    originalFrames = recorded;
+  } else {
+    const auto item = maneuvers.last().toObject();
+    lastManeuverEnd = item["start_s"].toDouble() + item["duration_s"].toDouble();
+  }
+  ++revision;
   frames = recorded;
   measurements = values;
   // Recordings made before the propeller model was added simply have no such block.
@@ -69,7 +128,50 @@ void FlightPanel::setMode(const QString &choice)
   duration = frames.last().toArray().at(0).toDouble();
   status = data.value("status").toString();
   error.clear();
-  restart();
+  emit recordingChanged();
+  return true;
+}
+
+void FlightPanel::changeTask(double up, double east, double durationSeconds)
+{
+  if (updating || telemetry.value("phase").toString() != "cruise")
+    return;
+  if (up == 0. && east == 0.) {
+    taskInfo = QStringLiteral("Укажите подъём или боковое смещение.");
+    emit changed();
+    return;
+  }
+  // Выбираем будущий кадр. До него у обеих записей общие положение и приборы.
+  switchTime = std::ceil((seconds + (Playing() ? 7. : 0.)) * 20.) / 20.;
+  if (switchTime + durationSeconds > cruiseEnd || switchTime < lastManeuverEnd) {
+    taskInfo = QStringLiteral("Нужен свободный интервал до торможения. Измените длительность или время подачи.");
+    emit changed();
+    return;
+  }
+  updating = true;
+  taskInfo = QStringLiteral("Проверяем маршрут. Начало манёвра в %1 с.").arg(switchTime, 0, 'f', 2);
+  emit changed();
+  worker.setWorkingDirectory(qEnvironmentVariable("DIAM_PROJECT"));
+  worker.start(qEnvironmentVariable("DIAM_PYTHON"), QStringList{
+    "-m", "diam20k.flight_control", "--revise", currentFolder, "--task",
+    QString::number(switchTime, 'f', 6), QString::number(durationSeconds),
+    QString::number(east), QString::number(up)});
+}
+
+QVariantList FlightPanel::series(const QString &key, int axis) const
+{
+  QVariantList result;
+  result.reserve(measurements.size());
+  for (const auto &row : measurements) {
+    const auto sample = row.toObject();
+    auto value = sample.value(key);
+    if (value.isUndefined())
+      value = sample.value("sensors").toObject().value(key);
+    if (axis >= 0)
+      value = value.toArray().at(axis);
+    result.append(value.isDouble() ? value.toVariant() : QVariant());
+  }
+  return result;
 }
 
 void FlightPanel::togglePlay()
@@ -100,7 +202,7 @@ void FlightPanel::restart()
 
 void FlightPanel::seek(double time)
 {
-  if (!Ready() || !std::isfinite(time))
+  if (updating || !Ready() || !std::isfinite(time))
     return;
   timer.stop();
   render(std::clamp(time, 0., duration));
@@ -123,17 +225,17 @@ void FlightPanel::render(double time)
 {
   seconds = time;
   // Find the last recorded frame at or before this playback time.
-  qsizetype low = 0, high = frames.size() - 1;
+  int low = 0, high = frames.size() - 1;
   while (low < high)
   {
-    const qsizetype mid = (low + high + 1) / 2;
+    const int mid = (low + high + 1) / 2;
     if (frames.at(mid).toArray().at(0).toDouble() <= time)
       low = mid;
     else
       high = mid - 1;
   }
   const auto a = frames.at(low).toArray();
-  const auto b = frames.at(std::min(low + 1, frames.size() - 1)).toArray();
+  const auto b = frames.at(std::min(low + 1, int(frames.size()) - 1)).toArray();
   const double t0 = a.at(0).toDouble(), t1 = b.at(0).toDouble();
   const double u = t1 > t0 ? (time - t0) / (t1 - t0) : 0.;
   const auto position = [&](int i) { return (1 - u)*a.at(i).toDouble() + u*b.at(i).toDouble(); };
@@ -162,10 +264,19 @@ void FlightPanel::render(double time)
   {
     // The propeller follows the tail and turns about the body x axis while the engine runs.
     const double angle = (1 - u)*propellerAngles.at(low).toDouble()
-        + u*propellerAngles.at(std::min(low + 1, frames.size() - 1)).toDouble();
+        + u*propellerAngles.at(std::min(low + 1, int(frames.size()) - 1)).toDouble();
     const auto spin = QQuaternion::fromAxisAndAngle(1, 0, 0, float(angle * 180.0 / M_PI));
     accepted = place("diam20k_propeller", center + q.rotatedVector(propellerOffset), q * spin);
   }
+  // У исходного пути нет коллизий. Показываем только линию выбранного ветрового режима.
+  const QString track = maneuvers.isEmpty() ? QString() : "diam20k_reference_" + mode;
+  if (track != visibleTrack) {
+    if (!visibleTrack.isEmpty() && place(visibleTrack.toUtf8().constData(), {0, 0, -1000}, {}))
+      visibleTrack.clear();
+    if (visibleTrack.isEmpty() && !track.isEmpty() && place(track.toUtf8().constData(), {}, {}))
+      visibleTrack = track;
+  }
+
   if (!accepted)
   {
     timer.stop();
@@ -174,6 +285,26 @@ void FlightPanel::render(double time)
   else
     error.clear();
   telemetry = measurements.at(low).toObject().toVariantMap();
+  // Сравниваем два рассчитанных положения в один момент, включая возврат и перемотку.
+  const auto before = originalFrames.at(low).toArray();
+  const auto after = originalFrames.at(std::min(low + 1, int(originalFrames.size()) - 1)).toArray();
+  const auto offset = [&](int i) {
+    return position(i) - ((1 - u)*before.at(i).toDouble() + u*after.at(i).toDouble());
+  };
+  telemetry["eastOffset"] = offset(1);
+  telemetry["upOffset"] = offset(3);
+  telemetry["hasRouteChange"] = !maneuvers.isEmpty();
+  for (const auto &value : maneuvers) {
+    const auto order = value.toObject();
+    const double start = order["start_s"].toDouble();
+    const double end = start + order["duration_s"].toDouble();
+    if (seconds > end)
+      continue;
+    telemetry["taskStart"] = start;
+    telemetry["taskPeak"] = (start + end) / 2;
+    telemetry["taskEnd"] = end;
+    break;
+  }
   emit changed();
 }
 
